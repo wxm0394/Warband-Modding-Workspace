@@ -1083,5 +1083,64 @@ items = [
         self.assertEqual(len(snap.entry_points), 1)
         self.assertEqual(snap.entry_points[0][2], "WARNING")
 
+    def test_software_3d_projection_and_render_list(self):
+        """验证零依赖纯 Python 3D 透视投影、近平面裁剪、画家算法深度排序与图层开关"""
+        from core.scene_editor.brf_geometry import make_unit_box_geometry
+        from core.scene_editor.brf_indexer import ScenePropRecord, SceneRecord
+        from core.scene_editor.sco_parser import ScoAiMesh, ScoFile, ScoGroundElevation, ScoMissionObject
+        from core.scene_editor.scene_3d_data import (
+            OrbitFlyCamera,
+            build_scene_3d_snapshot,
+            build_software_render_list,
+            project_point_perspective,
+        )
+
+        # 相机位于 (0, -20, 0)，平视 +Y 方向 (yaw=90, pitch=0)
+        cam = OrbitFlyCamera(x=0.0, y=-20.0, z=0.0, yaw_deg=90.0, pitch_deg=0.0)
+        # 正前方点应投影到屏幕中心 (400, 300)
+        p_center = project_point_perspective(cam, (0.0, 0.0, 0.0), 800, 600)
+        self.assertIsNotNone(p_center)
+        self.assertAlmostEqual(p_center[0], 400.0, places=3)
+        self.assertAlmostEqual(p_center[1], 300.0, places=3)
+        self.assertAlmostEqual(p_center[2], 20.0, places=3)
+
+        # 相机背后点应被近平面裁剪返回 None
+        self.assertIsNone(project_point_perspective(cam, (0.0, -25.0, 0.0), 800, 600))
+
+        # 构造含近/远两个物件、AI-Mesh、地形与 EP 的场景快照
+        near_obj = ScoMissionObject(meta_type=0, id_str="spr_near", origin=(0.0, -5.0, 0.0))
+        far_obj = ScoMissionObject(meta_type=0, id_str="spr_far", origin=(0.0, 20.0, 0.0))
+        ep_obj = ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(2.0, 0.0, 0.0))
+        sco = ScoFile(
+            objects=[near_obj, far_obj, ep_obj],
+            ai_mesh=ScoAiMesh(vertices=[(-5, -5, 0), (5, -5, 0), (5, 5, 0), (-5, 5, 0)], faces=[[0, 1, 2, 3]]),
+            elevation=ScoGroundElevation(size_x=2, size_y=2, heights=[0.0, 0.0, 0.0, 0.0]),
+        )
+        props = {
+            "spr_near": ScenePropRecord(id="spr_near", mesh_name="box_m", collision_body="bo_box"),
+            "spr_far": ScenePropRecord(id="spr_far", mesh_name="box_m", collision_body="0"),
+        }
+        snap = build_scene_3d_snapshot(
+            sco,
+            scene_record=SceneRecord(id="scn_sw", display_name="SW", min_x=-10, min_y=-10, max_x=30, max_y=30),
+            scene_props=props,
+            brf_meshes={"box_m": make_unit_box_geometry("box_m")},
+            brf_bodies={"bo_box": make_unit_box_geometry("bo_box", kind="body")},
+        )
+
+        tris, segs = build_software_render_list(snap, cam, 800, 600, selected_index=0)
+        self.assertGreater(len(tris), 20)
+        self.assertGreater(len(segs), 10)
+        # 验证画家算法按 depth 降序排列（远面先画，近面后画）
+        depths = [t.depth for t in tris]
+        self.assertEqual(depths, sorted(depths, reverse=True))
+
+        # 关闭所有面图层时应返回 0 个三角形
+        tris_off, _ = build_software_render_list(
+            snap, cam, 800, 600,
+            show_terrain=False, show_gray_models=False, show_aimesh=False,
+        )
+        self.assertEqual(len(tris_off), 0)
+
 if __name__ == "__main__":
     unittest.main()

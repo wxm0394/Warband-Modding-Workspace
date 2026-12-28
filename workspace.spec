@@ -38,6 +38,9 @@ hiddenimports = [
     'apps.item_stats_editor.workbench',
     'apps.scene_editor.workbench',
     'apps.scene_editor.viewport_3d',
+    'OpenGL',
+    'OpenGL.GL',
+    'OpenGL.GLU',
 ]
 
 a = Analysis(

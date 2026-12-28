@@ -30,6 +30,10 @@ from core.scene_editor.scene_3d_data import (
     transform_point,
     build_terrain_triangles,
     build_scene_3d_snapshot,
+    ProjectedTriangle,
+    ProjectedSegment,
+    project_point_perspective,
+    build_software_render_list,
 )
 
 __all__ = [
@@ -61,4 +65,8 @@ __all__ = [
     "transform_point",
     "build_terrain_triangles",
     "build_scene_3d_snapshot",
+    "ProjectedTriangle",
+    "ProjectedSegment",
+    "project_point_perspective",
+    "build_software_render_list",
 ]
