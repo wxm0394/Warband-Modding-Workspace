@@ -11,9 +11,16 @@ from core import (
     LocalizationManager,
     CrossReferenceValidator,
     BuildRunner,
+    TroopTreeBuilder,
 )
-from core.module_source_parser.writer import patch_troop_equipment, save_troops_transaction
-from core.module_source_parser.parser import parse_items, parse_troops
+from core.module_source_parser.writer import (
+    apply_ast_replacements,
+    format_upgrade_call,
+    patch_troop_equipment,
+    patch_troops_source,
+    save_troops_transaction,
+)
+from core.module_source_parser.parser import parse_items, parse_troops, parse_troop_upgrades
 from core.compiled_txt_parser.txt_parser import CompiledTxtParser
 from core.compiled_txt_parser.scripts_patcher import (
     TAG_FACTION_BASE,
@@ -40,6 +47,23 @@ troops = [
 troops += [
   ["guard_grenadier", "近卫掷弹兵", "近卫掷弹兵", tf_guarantee_all, 0, 0, fac_kingdom_1, [itm_french_musket, itm_cartridges], def_attrib|level(25), wp(140), knows_common, 0, 0],
 ]
+"""
+
+# 含 upgrade / upgrade2 升级链的 module_troops.py 样本
+TROOP_TREE_CODE = """from header_troops import *
+
+troops = [
+  ["recruit", "法军新兵", "法军新兵", tf_guarantee_boots, 0, 0, fac_kingdom_1, [itm_club], def_attrib|level(4), wp(40), 0, 0, 0],
+  ["fusilier", "法军线列步兵", "法军线列步兵", tf_guarantee_all, 0, 0, fac_kingdom_1, [itm_french_musket, itm_cartridges], def_attrib|level(14), wp(100), 0, 0, 0],
+  ["voltigeur", "法军轻步兵", "法军轻步兵", tf_guarantee_all, 0, 0, fac_kingdom_1, [itm_rifle, itm_cartridges], def_attrib|level(16), wp(110), 0, 0, 0],
+  ["hussar", "骠骑兵", "骠骑兵", tf_mounted|tf_guarantee_horse, 0, 0, fac_kingdom_1, [itm_saber, itm_courser], def_attrib|level(20), wp(130), 0, 0, 0],
+  ["militia_lone", "孤立民兵", "孤立民兵", tf_guarantee_boots, 0, 0, fac_kingdom_1, [itm_pitchfork], def_attrib|level(5), wp(30), 0, 0, 0],
+  ["hero_marshal", "元帅", "元帅", tf_hero, 0, 0, fac_kingdom_1, [itm_saber], def_attrib|level(30), wp(200), 0, 0, 0],
+  ["prussian_line", "普鲁士线列", "普鲁士线列", tf_guarantee_all, 0, 0, fac_kingdom_2, [itm_french_musket], def_attrib|level(12), wp(95), 0, 0, 0],
+]
+
+upgrade(troops, "recruit", "fusilier")
+upgrade2(troops, "trp_fusilier", "voltigeur", "trp_hussar")
 """
 
 # 真实 Warband list 格式 module_items.py 样本（含 += 追加）
@@ -78,6 +102,7 @@ class TestSharedCore(unittest.TestCase):
         fusilier = next(t for t in troops if t.id == "trp_french_fusilier")
         self.assertEqual(fusilier.name_singular, "法军线列步兵")
         self.assertEqual(fusilier.faction_id, "fac_kingdom_1")
+        self.assertEqual(fusilier.level, 15)
         self.assertEqual(
             fusilier.equipment,
             ["itm_french_musket", "(itm_bayonet, imod_balanced)", "itm_cartridges"],
@@ -86,6 +111,7 @@ class TestSharedCore(unittest.TestCase):
 
         grenadier = next(t for t in troops if t.id == "trp_guard_grenadier")
         self.assertEqual(grenadier.equipment, ["itm_french_musket", "itm_cartridges"])
+        self.assertEqual(grenadier.level, 25)
 
     def test_patch_troop_equipment_utf8_and_consecutive_saves(self):
         """验证中文/重音同行 UTF-8 字节偏移替换，以及连续两次保存后 AST 坐标刷新不损坏源码"""
@@ -294,7 +320,6 @@ class TestSharedCore(unittest.TestCase):
         self.assertFalse(ctx.report.is_source_ready)
         self.assertEqual(ctx.config.project_name, "MockMod")
 
-
     def test_project_context_no_false_git_and_forward_compat_load(self):
         """非 Git 目录不应误报工具自身的 Git 仓库；.workspace_config.json 含多余字段时应安全加载"""
         mod_dir = self.root / "PlainMod"
@@ -403,12 +428,174 @@ class TestSharedCore(unittest.TestCase):
         # 验证 cancel_event 中止长耗时构建
         ctx.config.build_command = 'python3 -c "import time; print(\'tick\', flush=True); time.sleep(10)"'
         cancel_evt = threading.Event()
+
         def _trigger_cancel(line: str):
             if "tick" in line:
                 cancel_evt.set()
+
         ok3, output3, _ = BuildRunner.run_build(ctx, output_callback=_trigger_cancel, cancel_event=cancel_evt)
         self.assertFalse(ok3)
         self.assertIn("已取消编译进程", output3)
+
+    # ---------------- Iteration 1: 兵种树解析、通用 AST 替换与校验 ----------------
+
+    def test_parse_troop_upgrades_and_levels(self):
+        """验证 parse_troop_upgrades、trp_ 前缀归一化、level(N) 提取及 AST 坐标回填"""
+        decls = parse_troop_upgrades(TROOP_TREE_CODE)
+        self.assertEqual(len(decls), 2)
+        self.assertEqual(decls[0].base_id, "trp_recruit")
+        self.assertEqual(decls[0].target1_id, "trp_fusilier")
+        self.assertIsNone(decls[0].target2_id)
+        self.assertEqual(decls[0].func_name, "upgrade")
+        self.assertIsNotNone(decls[0].ast_coords)
+
+        self.assertEqual(decls[1].base_id, "trp_fusilier")
+        self.assertEqual(decls[1].target1_id, "trp_voltigeur")
+        self.assertEqual(decls[1].target2_id, "trp_hussar")
+        self.assertEqual(decls[1].func_name, "upgrade2")
+
+        troops = parse_troops(TROOP_TREE_CODE)
+        by_id = {t.id: t for t in troops}
+        self.assertEqual(by_id["trp_recruit"].level, 4)
+        self.assertEqual(by_id["trp_recruit"].upgrade_troop_1, "trp_fusilier")
+        self.assertIsNone(by_id["trp_recruit"].upgrade_troop_2)
+        self.assertIsNotNone(by_id["trp_recruit"].upgrade_ast_coords)
+
+        self.assertEqual(by_id["trp_fusilier"].level, 14)
+        self.assertEqual(by_id["trp_fusilier"].upgrade_troop_1, "trp_voltigeur")
+        self.assertEqual(by_id["trp_fusilier"].upgrade_troop_2, "trp_hussar")
+
+    def test_patch_troops_source_combined_equipment_and_upgrades(self):
+        """验证通用 AST 替换引擎同步写回装备 + upgrade->upgrade2 更新 + 清空为 pass + 末尾追加新声明"""
+        target_file = self.root / "module_troops.py"
+        target_file.write_text(TROOP_TREE_CODE, encoding="utf-8")
+
+        troops = parse_troops(TROOP_TREE_CODE)
+        by_id = {t.id: t for t in troops}
+
+        # 1. recruit: 改装备 + 从 upgrade 扩展为 upgrade2
+        recruit = by_id["trp_recruit"]
+        recruit.equipment = ["itm_club", "itm_hat"]
+        recruit.upgrade_troop_1 = "trp_fusilier"
+        recruit.upgrade_troop_2 = "trp_militia_lone"
+
+        # 2. fusilier: 清空两条升级路径（原位替换为 pass）
+        fusilier = by_id["trp_fusilier"]
+        fusilier.upgrade_troop_1 = None
+        fusilier.upgrade_troop_2 = None
+
+        # 3. voltigeur: 原本无 upgrade_ast_coords，新增 upgrade 声明（应追加至文件末尾）
+        voltigeur = by_id["trp_voltigeur"]
+        voltigeur.upgrade_troop_1 = "trp_hussar"
+
+        tx = save_troops_transaction(
+            file_path=target_file,
+            modified_troops=[recruit, fusilier, voltigeur],
+            backup_dir=self.backup_dir,
+            original_mtime=target_file.stat().st_mtime,
+        )
+        tx.commit()
+
+        patched = target_file.read_text(encoding="utf-8")
+        ast.parse(patched)
+        self.assertIn('"法军新兵"', patched)
+        self.assertIn('upgrade2(troops, "recruit", "fusilier", "militia_lone")', patched)
+        self.assertIn("\npass\n", patched)
+        self.assertIn('upgrade(troops, "voltigeur", "hussar")', patched)
+
+        # 重新解析验证闭环一致
+        reparsed = {t.id: t for t in parse_troops(patched)}
+        self.assertEqual(reparsed["trp_recruit"].equipment, ["itm_club", "itm_hat"])
+        self.assertEqual(reparsed["trp_recruit"].upgrade_troop_1, "trp_fusilier")
+        self.assertEqual(reparsed["trp_recruit"].upgrade_troop_2, "trp_militia_lone")
+        self.assertIsNone(reparsed["trp_fusilier"].upgrade_troop_1)
+        self.assertIsNone(reparsed["trp_fusilier"].upgrade_troop_2)
+        self.assertEqual(reparsed["trp_voltigeur"].upgrade_troop_1, "trp_hussar")
+
+        # 边界检查：仅设 target2 时应自动归一化为单分支 upgrade
+        self.assertEqual(format_upgrade_call("trp_a", None, "trp_b"), 'upgrade(troops, "a", "b")')
+        self.assertIsNone(format_upgrade_call("trp_a", None, None))
+        # 空替换列表应原样返回
+        self.assertEqual(apply_ast_replacements("x = 1\n", []), "x = 1\n")
+
+    def test_compiled_txt_parser_troops_upgrade_indices(self):
+        """验证 troops.txt 整数 upgrade1/upgrade2 索引正确反查为 trp_id（0 表示无升级）"""
+        troops_txt = self.root / "troops.txt"
+        troops_txt.write_text(
+            "troopsfile version 2\n"
+            "3\n"
+            "trp_recruit Recruit Recruits 0 0 0 0 1 1 2\n"
+            " -1 0 -1 0\n"
+            " 1 1 1 1 1\n"
+            " 0 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0 0 0\n"
+            "trp_fusilier Fusilier Fusiliers 0 0 0 0 1 2 0\n"
+            " -1 0 -1 0\n"
+            " 1 1 1 1 1\n"
+            " 0 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0 0 0\n"
+            "trp_hussar Hussar Hussars 0 0 0 0 1 0 0\n"
+            " -1 0 -1 0\n"
+            " 1 1 1 1 1\n"
+            " 0 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0\n"
+            " 0 0 0 0 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        troops = CompiledTxtParser.parse_troops_txt(troops_txt)
+        self.assertEqual(len(troops), 3)
+        self.assertEqual(troops[0].upgrade_troop_1, "trp_fusilier")
+        self.assertEqual(troops[0].upgrade_troop_2, "trp_hussar")
+        self.assertEqual(troops[1].upgrade_troop_1, "trp_hussar")
+        self.assertIsNone(troops[1].upgrade_troop_2)
+        self.assertIsNone(troops[2].upgrade_troop_1)
+        self.assertIsNone(troops[2].upgrade_troop_2)
+
+    def test_troop_tree_builder_layout_roles_and_five_validations(self):
+        """验证 TroopTreeBuilder 阵营分层布局、角色推断及 5 项结构校验（悬空/环路/重复/跨阵营/等级倒挂）"""
+        troops = parse_troops(TROOP_TREE_CODE)
+        layouts = TroopTreeBuilder.build_faction_layouts(troops)
+        self.assertIn("fac_kingdom_1", layouts)
+
+        fac1 = layouts["fac_kingdom_1"]
+        self.assertEqual(fac1.roots, ["trp_recruit"])
+        # 非英雄孤立兵种计入 isolated，tf_hero 不计入
+        self.assertEqual(fac1.isolated, ["trp_militia_lone"])
+        self.assertEqual(fac1.nodes["trp_recruit"].tier, 0)
+        self.assertEqual(fac1.nodes["trp_fusilier"].tier, 1)
+        self.assertEqual(fac1.nodes["trp_voltigeur"].tier, 2)
+        self.assertEqual(fac1.nodes["trp_hussar"].tier, 2)
+
+        by_id = {t.id: t for t in troops}
+        self.assertEqual(TroopTreeBuilder.infer_role_tag(by_id["trp_recruit"]), "步兵")
+        self.assertEqual(TroopTreeBuilder.infer_role_tag(by_id["trp_fusilier"]), "火枪")
+        self.assertEqual(TroopTreeBuilder.infer_role_tag(by_id["trp_hussar"]), "骑兵")
+
+        # 构造包含全部 5 类缺陷的兵种树代码
+        buggy_code = (
+            TROOP_TREE_CODE
+            + 'upgrade(troops, "recruit", "fusilier")\n'          # 1. 重复声明 (WARNING)
+            + 'upgrade(troops, "voltigeur", "nonexistent_trp")\n' # 2. 悬空目标 (ERROR)
+            + 'upgrade(troops, "hussar", "recruit")\n'            # 3. 环路 (ERROR) + 等级倒挂 (20 -> 4, WARNING)
+            + 'upgrade(troops, "militia_lone", "prussian_line")\n'  # 4. 跨阵营 (fac_kingdom_1 -> fac_kingdom_2, WARNING)
+        )
+        buggy_troops = parse_troops(buggy_code)
+        buggy_decls = parse_troop_upgrades(buggy_code)
+
+        # 含环路时布局计算仍应安全终止
+        buggy_layouts = TroopTreeBuilder.build_faction_layouts(buggy_troops)
+        self.assertIn("fac_kingdom_1", buggy_layouts)
+
+        issues = TroopTreeBuilder.validate(buggy_troops, buggy_decls)
+        messages = [i.message for i in issues]
+        self.assertTrue(any(i.severity == "ERROR" and "不存在" in i.message for i in issues), messages)
+        self.assertTrue(any(i.severity == "ERROR" and "死循环" in i.message for i in issues), messages)
+        self.assertTrue(any(i.severity == "WARNING" and "重复声明" in i.message for i in issues), messages)
+        self.assertTrue(any(i.severity == "WARNING" and "跨阵营" in i.message for i in issues), messages)
+        self.assertTrue(any(i.severity == "WARNING" and "等级倒挂" in i.message for i in issues), messages)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -103,6 +103,7 @@ class CompiledTxtParser:
             return troops
 
         idx = 2
+        raw_upgrades: List[tuple] = []
         while idx < len(lines):
             line = lines[idx]
             if line.startswith("trp_"):
@@ -112,6 +113,15 @@ class CompiledTxtParser:
                 name_plur = parts[2].replace("_", " ") if len(parts) > 2 else name_sing
                 flags = parts[4] if len(parts) > 4 else None
                 faction_id = parts[7] if len(parts) > 7 else None
+                try:
+                    up1_idx = int(parts[8]) if len(parts) > 8 else 0
+                except ValueError:
+                    up1_idx = 0
+                try:
+                    up2_idx = int(parts[9]) if len(parts) > 9 else 0
+                except ValueError:
+                    up2_idx = 0
+                raw_upgrades.append((up1_idx, up2_idx))
 
                 equipment: List[str] = []
                 if idx + 1 < len(lines):
@@ -142,6 +152,14 @@ class CompiledTxtParser:
                     )
                 )
             idx += 1
+
+        # 二遍映射：将 troops.txt 中的非零整数升级索引还原为 trp_id
+        for trp, (u1, u2) in zip(troops, raw_upgrades):
+            if 0 < u1 < len(troops):
+                trp.upgrade_troop_1 = troops[u1].id
+            if 0 < u2 < len(troops):
+                trp.upgrade_troop_2 = troops[u2].id
+
         return troops
 
     @staticmethod
