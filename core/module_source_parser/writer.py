@@ -1,7 +1,8 @@
 import ast
 from pathlib import Path
 from typing import List, Optional, Tuple
-from core.data_models.models import AstCoordinates, Troop
+from core.data_models.models import AstCoordinates, ItemRef, Troop
+from core.module_source_parser.item_codec import format_stats_expr
 from core.backup_diff.transaction import Transaction
 
 
@@ -113,6 +114,22 @@ def patch_troops_source(source_code: str, modified_troops: List[Troop]) -> str:
     return patched
 
 
+def patch_items_source(source_code: str, modified_items: List[ItemRef]) -> str:
+    """
+    通过通用 AST 替换引擎原位写回 module_items.py 中的物品 flags、price 与 stats 表达式。
+    完全保留原有注释、缩进、mesh 列表、triggers 与未修改字段。
+    """
+    replacements: List[Tuple[AstCoordinates, str]] = []
+    for item in modified_items:
+        if item.flags_ast_coords is not None and item.flags is not None:
+            replacements.append((item.flags_ast_coords, item.flags.strip() or "0"))
+        if item.price_ast_coords is not None:
+            replacements.append((item.price_ast_coords, str(int(item.price))))
+        if item.stats_ast_coords is not None:
+            replacements.append((item.stats_ast_coords, format_stats_expr(item.stats)))
+    return apply_ast_replacements(source_code, replacements)
+
+
 def save_troops_transaction(
     file_path: Path,
     modified_troops: List[Troop],
@@ -120,13 +137,39 @@ def save_troops_transaction(
     description: str = "更新兵种装备与升级路线",
     original_mtime: Optional[float] = None,
 ) -> Transaction:
-    """
-    生成一个写回事务，可供调用者进行 diff 预览或直接 commit
-    """
+    """生成一个兵种写回事务，可供调用者进行 diff 预览或直接 commit。"""
     with open(file_path, "r", encoding="utf-8") as f:
         original = f.read()
 
     patched = patch_troops_source(original, modified_troops)
+
+    def ast_verifier(content: str) -> bool:
+        ast.parse(content)
+        return True
+
+    tx = Transaction(
+        target_file=file_path,
+        new_content=patched,
+        description=description,
+        backup_dir=backup_dir,
+        original_mtime=original_mtime,
+    )
+    tx.verify(ast_verifier)
+    return tx
+
+
+def save_items_transaction(
+    file_path: Path,
+    modified_items: List[ItemRef],
+    backup_dir: Path,
+    description: str = "更新物品数值与标签",
+    original_mtime: Optional[float] = None,
+) -> Transaction:
+    """生成一个物品数值写回事务，带 AST 语法校验、diff 预览与原子备份。"""
+    with open(file_path, "r", encoding="utf-8") as f:
+        original = f.read()
+
+    patched = patch_items_source(original, modified_items)
 
     def ast_verifier(content: str) -> bool:
         ast.parse(content)

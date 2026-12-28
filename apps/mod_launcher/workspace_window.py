@@ -10,6 +10,7 @@ from core.context import ProjectContext, ProjectConfig, COMMON_WARBAND_PATHS
 from core.localization.manager import LocalizationManager
 from core.build_runner.runner import BuildRunner
 from apps.troop_equipment_editor.workbench import TroopEquipmentWorkbench
+from apps.item_stats_editor.workbench import ItemStatsWorkbench
 from apps.map_editor.map_editor import MapEditor
 
 class BuildWorker(QThread):
@@ -100,6 +101,10 @@ class WorkspaceWindow(QMainWindow):
         self.troop_workbench = TroopEquipmentWorkbench(self.ctx, self.loc)
         self.tabs.addTab(self.troop_workbench, "⚔️ 兵种与装备")
 
+        # Tab 3: 物品数值编辑器
+        self.item_workbench = ItemStatsWorkbench(self.ctx, self.loc)
+        self.tabs.addTab(self.item_workbench, "🛡️ 物品数值编辑")
+
         # Tab 3: 本地化中心
         self.tab_localization = self.create_localization_tab()
         self.tabs.addTab(self.tab_localization, "🌐 文本本地化")
@@ -169,6 +174,10 @@ class WorkspaceWindow(QMainWindow):
         # 3. 载入兵种与装备数据
         self.troop_workbench.loc = self.loc
         self.troop_workbench.load_from_context(self.ctx)
+
+        # 3.5 载入物品数值编辑器数据
+        self.item_workbench.loc = self.loc
+        self.item_workbench.load_from_context(self.ctx)
 
         # 4. 切换 Mod 前先清空旧画布并注入最新 ctx/loc，再按需部署 map.txt 与 parties.txt
         self.map_editor_widget.clear_project()

@@ -1,6 +1,11 @@
 import ast
 from typing import List, Optional
 from core.data_models.models import ItemRef, Troop, TroopUpgradeDecl, AstCoordinates
+from core.module_source_parser.item_codec import (
+    ItemStats,
+    extract_item_type_from_flags,
+    parse_stats_expr,
+)
 
 
 def _normalize_trp_id(raw: str) -> str:
@@ -75,10 +80,36 @@ def _node_coords(node: ast.AST) -> AstCoordinates:
     )
 
 
+def _extract_first_mesh_name(node: ast.AST) -> Optional[str]:
+    """从 module_items.py 索引 2 的网格列表 `[("musket", 0), ...]` 中提取首个 mesh 名称。"""
+    if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+        first = node.elts[0]
+        if isinstance(first, (ast.Tuple, ast.List)) and first.elts:
+            mnode = first.elts[0]
+            if isinstance(mnode, ast.Constant) and isinstance(mnode.value, str):
+                return mnode.value
+    return None
+
+
+def _extract_int_literal(node: ast.AST) -> Optional[int]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return int(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+    ):
+        return -int(node.operand.value)
+    return None
+
+
 def parse_items(source_code: str) -> List[ItemRef]:
     """
-    解析 module_items.py，提取物品列表。
-    同时兼容标准 Warband 列表条目 `[...]` 与元组条目 `(...)`，以及 `items += [...]`。
+    解析 module_items.py，提取物品 ID、名称、首网格、类型、标签、价格、全量数值及 AST 坐标。
+    标准 Warband item 条目格式:
+      [id, name, meshes, flags, capabilities, price, stats_expr, modifiers, (triggers), (factions)]
+    同时兼容列表条目 `[...]` 与元组条目 `(...)`，以及 `items += [...]`。
     """
     tree = ast.parse(source_code)
     parsed_items: List[ItemRef] = []
@@ -88,23 +119,65 @@ def parse_items(source_code: str) -> List[ItemRef]:
             item_id_node = el.elts[0]
             item_name_node = el.elts[1]
 
-            if (
+            if not (
                 isinstance(item_id_node, ast.Constant)
                 and isinstance(item_id_node.value, str)
                 and isinstance(item_name_node, ast.Constant)
                 and isinstance(item_name_node.value, str)
             ):
-                item_id = item_id_node.value
-                if not item_id.startswith("itm_"):
-                    item_id = f"itm_{item_id}"
+                continue
 
-                parsed_items.append(
-                    ItemRef(
-                        id=item_id,
-                        display_name=item_name_node.value,
-                        numeric_id=idx,
-                    )
+            item_id = item_id_node.value
+            if not item_id.startswith("itm_"):
+                item_id = f"itm_{item_id}"
+
+            mesh_name = _extract_first_mesh_name(el.elts[2]) if len(el.elts) >= 3 else None
+
+            flags_str: Optional[str] = None
+            flags_coords: Optional[AstCoordinates] = None
+            item_type: Optional[str] = None
+            if len(el.elts) >= 4:
+                flags_str = _expr_to_str(source_code, el.elts[3])
+                flags_coords = _node_coords(el.elts[3])
+                item_type = extract_item_type_from_flags(flags_str)
+
+            capabilities_str = _expr_to_str(source_code, el.elts[4]) if len(el.elts) >= 5 else None
+
+            price_val = 0
+            price_coords: Optional[AstCoordinates] = None
+            if len(el.elts) >= 6:
+                parsed_price = _extract_int_literal(el.elts[5])
+                if parsed_price is not None:
+                    price_val = parsed_price
+                    price_coords = _node_coords(el.elts[5])
+
+            stats = ItemStats()
+            stats_coords: Optional[AstCoordinates] = None
+            if len(el.elts) >= 7:
+                stats = parse_stats_expr(el.elts[6], source_code)
+                stats_coords = _node_coords(el.elts[6])
+
+            modifiers_str = _expr_to_str(source_code, el.elts[7]) if len(el.elts) >= 8 else None
+
+            parsed_items.append(
+                ItemRef(
+                    id=item_id,
+                    display_name=item_name_node.value,
+                    numeric_id=idx,
+                    item_type=item_type,
+                    mesh_name=mesh_name,
+                    price=price_val,
+                    weight=stats.weight,
+                    flags=flags_str,
+                    capabilities=capabilities_str,
+                    modifiers=modifiers_str,
+                    stats=stats,
+                    flags_ast_coords=flags_coords,
+                    price_ast_coords=price_coords,
+                    stats_ast_coords=stats_coords,
+                    source_kind="module_source",
                 )
+            )
     return parsed_items
 
 

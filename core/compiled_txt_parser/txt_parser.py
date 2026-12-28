@@ -1,6 +1,11 @@
 from pathlib import Path
 from typing import List, Dict, Optional
 from core.data_models.models import ItemRef, Troop, Party
+from core.module_source_parser.item_codec import (
+    ItemStats,
+    decode_damage_int,
+    extract_item_type_from_int,
+)
 
 
 def _read_text_auto(file_path: Path) -> str:
@@ -31,12 +36,30 @@ def _classify_party_type(party_id: str) -> str:
     return "other"
 
 
+def _safe_int(parts: List[str], idx: int, default: int = 0) -> int:
+    if idx >= len(parts):
+        return default
+    try:
+        return int(parts[idx])
+    except ValueError:
+        return default
+
+
+def _safe_float(parts: List[str], idx: int, default: float = 0.0) -> float:
+    if idx >= len(parts):
+        return default
+    try:
+        return float(parts[idx])
+    except ValueError:
+        return default
+
+
 class CompiledTxtParser:
     """Warband 编译后 TXT 文件解析器"""
 
     @staticmethod
     def parse_item_kinds1(file_path: Path) -> List[ItemRef]:
-        """解析 item_kinds1.txt，按 num_meshes 动态定位价格与重量并填充 numeric_id"""
+        """解析 item_kinds1.txt，按 num_meshes 动态定位全量数值、类型低字节与伤害位掩码"""
         items: List[ItemRef] = []
         if not file_path.exists():
             return items
@@ -54,37 +77,70 @@ class CompiledTxtParser:
                 item_id = parts[0]
                 display_name = parts[1].replace("_", " ") if len(parts) > 1 else item_id
                 mesh_name: Optional[str] = None
+                item_type: Optional[str] = None
+                flags_str: Optional[str] = None
+                capabilities_str: Optional[str] = None
+                modifiers_str: Optional[str] = None
                 price = 0
-                weight = 0.0
+                stats = ItemStats()
 
-                # 格式: itm_id Name Plural num_meshes (mesh_name mesh_bits)*N item_flags capabilities price modifier_bits weight ...
+                # 格式: itm_id Name Plural num_meshes (mesh_name mesh_bits)*N
+                # base+0: item_flags, base+1: capabilities, base+2: price, base+3: modifier_bits,
+                # base+4: weight, base+5: abundance, base+6: head_armor, base+7: body_armor,
+                # base+8: leg_armor, base+9: difficulty, base+10: hit_points, base+11: spd_rtng,
+                # base+12: shoot_speed, base+13: weapon_length, base+14: max_ammo,
+                # base+15: thrust_damage (encoded), base+16: swing_damage (encoded)
                 if len(parts) >= 4:
-                    try:
-                        num_meshes = int(parts[3])
-                    except ValueError:
-                        num_meshes = 0
+                    num_meshes = _safe_int(parts, 3, 0)
                     if num_meshes > 0 and len(parts) > 4:
                         mesh_name = parts[4]
                     base = 4 + 2 * num_meshes
-                    if len(parts) > base + 2:
-                        try:
-                            price = int(parts[base + 2])
-                        except ValueError:
-                            pass
-                    if len(parts) > base + 4:
-                        try:
-                            weight = float(parts[base + 4])
-                        except ValueError:
-                            pass
+
+                    if len(parts) > base:
+                        flags_str = parts[base]
+                        flags_int = _safe_int(parts, base, 0)
+                        item_type = extract_item_type_from_int(flags_int)
+                    if len(parts) > base + 1:
+                        capabilities_str = parts[base + 1]
+                    price = _safe_int(parts, base + 2, 0)
+                    if len(parts) > base + 3:
+                        modifiers_str = parts[base + 3]
+
+                    stats.weight = _safe_float(parts, base + 4, 0.0)
+                    stats.abundance = _safe_int(parts, base + 5, 0)
+                    stats.head_armor = _safe_int(parts, base + 6, 0)
+                    stats.body_armor = _safe_int(parts, base + 7, 0)
+                    stats.leg_armor = _safe_int(parts, base + 8, 0)
+                    stats.difficulty = _safe_int(parts, base + 9, 0)
+                    stats.hit_points = _safe_int(parts, base + 10, 0)
+                    stats.spd_rtng = _safe_int(parts, base + 11, 0)
+                    stats.shoot_speed = _safe_int(parts, base + 12, 0)
+                    stats.weapon_length = _safe_int(parts, base + 13, 0)
+                    stats.max_ammo = _safe_int(parts, base + 14, 0)
+
+                    if len(parts) > base + 15:
+                        tdmg, ttype = decode_damage_int(_safe_int(parts, base + 15, 0))
+                        stats.thrust_damage = tdmg
+                        stats.thrust_damage_type = ttype
+                    if len(parts) > base + 16:
+                        sdmg, stype = decode_damage_int(_safe_int(parts, base + 16, 0))
+                        stats.swing_damage = sdmg
+                        stats.swing_damage_type = stype
 
                 items.append(
                     ItemRef(
                         id=item_id,
                         display_name=display_name,
                         numeric_id=numeric_id,
+                        item_type=item_type,
                         mesh_name=mesh_name,
                         price=price,
-                        weight=weight,
+                        weight=stats.weight,
+                        flags=flags_str,
+                        capabilities=capabilities_str,
+                        modifiers=modifiers_str,
+                        stats=stats,
+                        source_kind="compiled_txt",
                     )
                 )
                 numeric_id += 1
@@ -113,14 +169,8 @@ class CompiledTxtParser:
                 name_plur = parts[2].replace("_", " ") if len(parts) > 2 else name_sing
                 flags = parts[4] if len(parts) > 4 else None
                 faction_id = parts[7] if len(parts) > 7 else None
-                try:
-                    up1_idx = int(parts[8]) if len(parts) > 8 else 0
-                except ValueError:
-                    up1_idx = 0
-                try:
-                    up2_idx = int(parts[9]) if len(parts) > 9 else 0
-                except ValueError:
-                    up2_idx = 0
+                up1_idx = _safe_int(parts, 8, 0)
+                up2_idx = _safe_int(parts, 9, 0)
                 raw_upgrades.append((up1_idx, up2_idx))
 
                 equipment: List[str] = []
@@ -183,11 +233,8 @@ class CompiledTxtParser:
                 menu_id = parts[6]
                 party_template = parts[7]
                 faction_id = parts[8]
-                try:
-                    x = float(parts[14])
-                    y = float(parts[15])
-                except ValueError:
-                    x, y = 0.0, 0.0
+                x = _safe_float(parts, 14, 0.0)
+                y = _safe_float(parts, 15, 0.0)
 
                 parties.append(
                     Party(

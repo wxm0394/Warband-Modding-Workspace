@@ -12,6 +12,8 @@ from core import (
     CrossReferenceValidator,
     BuildRunner,
     TroopTreeBuilder,
+    ItemStats,
+    validate_item_stats,
 )
 from core.module_source_parser.writer import (
     apply_ast_replacements,
@@ -19,6 +21,15 @@ from core.module_source_parser.writer import (
     patch_troop_equipment,
     patch_troops_source,
     save_troops_transaction,
+    patch_items_source,
+    save_items_transaction,
+)
+from core.module_source_parser.item_codec import (
+    decode_damage_int,
+    encode_damage_int,
+    extract_item_type_from_int,
+    format_stats_expr,
+    toggle_flag_token,
 )
 from core.module_source_parser.parser import parse_items, parse_troops, parse_troop_upgrades
 from core.compiled_txt_parser.txt_parser import CompiledTxtParser
@@ -596,6 +607,151 @@ class TestSharedCore(unittest.TestCase):
         self.assertTrue(any(i.severity == "WARNING" and "跨阵营" in i.message for i in issues), messages)
         self.assertTrue(any(i.severity == "WARNING" and "等级倒挂" in i.message for i in issues), messages)
 
+
+    # ---------------- Iteration 2: 物品数值编辑器、位掩码解码与 AST 无损写回 ----------------
+
+    def test_item_codec_damage_bitmask_and_flag_toggles(self):
+        """验证伤害 8-bit 编解码、低字节物品类型解码及 flags 无损开关"""
+        for val, dtype in ((0, "cut"), (35, "cut"), (42, "pierce"), (28, "blunt"), (255, "pierce")):
+            raw = encode_damage_int(val, dtype)
+            dec_val, dec_type = decode_damage_int(raw)
+            self.assertEqual((dec_val, dec_type), (val, dtype))
+
+        # 0x00010011 -> 低字节 0x11 = itp_type_musket
+        self.assertEqual(extract_item_type_from_int(0x00010011), "itp_type_musket")
+        self.assertEqual(extract_item_type_from_int(0x00000002), "itp_type_one_handed_wpn")
+
+        flags = "itp_type_one_handed_wpn|itp_primary|itp_custom_mod_flag"
+        flags2 = toggle_flag_token(flags, "itp_merchandise", True)
+        self.assertIn("itp_merchandise", flags2)
+        self.assertIn("itp_custom_mod_flag", flags2)
+        flags3 = toggle_flag_token(flags2, "itp_primary", False)
+        self.assertNotIn("itp_primary", flags3)
+        self.assertIn("itp_custom_mod_flag", flags3)
+
+    def test_parse_items_full_stats_and_patch_utf8_lossless(self):
+        """验证 module_items.py 全量数值解析、自定义宏保留、UTF-8 原位替换与事务回读闭环"""
+        items_code = """from header_items import *
+
+items = [
+  ["charleville_musket", "夏尔维尔火枪", [("musket_mesh", 0)], itp_type_musket|itp_merchandise|itp_primary, itcf_carry_spear, 450, weight(4.25)|abundance(80)|difficulty(0)|spd_rtng(42)|shoot_speed(155)|thrust_damage(78, pierce)|max_ammo(1)|accuracy(75)|custom_mod_macro(9), imodbits_none],
+  ["cuirass_heavy", "重型胸甲", [("cuirass_mesh", 0)], itp_type_body_armor|itp_merchandise, 0, 1200, weight(16.0)|head_armor(0)|body_armor(54)|leg_armor(14)|difficulty(9), imodbits_armor],
+]
+"""
+        target = self.root / "module_items.py"
+        target.write_text(items_code, encoding="utf-8")
+
+        items = parse_items(items_code)
+        self.assertEqual(len(items), 2)
+
+        musket = items[0]
+        self.assertEqual(musket.id, "itm_charleville_musket")
+        self.assertEqual(musket.item_type, "itp_type_musket")
+        self.assertEqual(musket.mesh_name, "musket_mesh")
+        self.assertEqual(musket.price, 450)
+        self.assertAlmostEqual(musket.stats.weight, 4.25)
+        self.assertEqual(musket.stats.abundance, 80)
+        self.assertEqual(musket.stats.spd_rtng, 42)
+        self.assertEqual(musket.stats.shoot_speed, 155)
+        self.assertEqual(musket.stats.thrust_damage, 78)
+        self.assertEqual(musket.stats.thrust_damage_type, "pierce")
+        self.assertEqual(musket.stats.max_ammo, 1)
+        self.assertEqual(musket.stats.accuracy, 75)
+        self.assertEqual(musket.stats.extra_tokens, ["custom_mod_macro(9)"])
+        self.assertIsNotNone(musket.price_ast_coords)
+        self.assertIsNotNone(musket.stats_ast_coords)
+        self.assertIsNotNone(musket.flags_ast_coords)
+
+        # 修改火枪价格、伤害类型、增加标签并修改胸甲护甲
+        musket.price = 680
+        musket.stats.thrust_damage = 92
+        musket.stats.thrust_damage_type = "blunt"
+        musket.stats.weight = 3.8
+        musket.flags = toggle_flag_token(musket.flags, "itp_unique", True)
+
+        cuirass = items[1]
+        cuirass.price = 1500
+        cuirass.stats.body_armor = 62
+
+        tx = save_items_transaction(
+            file_path=target,
+            modified_items=[musket, cuirass],
+            backup_dir=self.backup_dir,
+            original_mtime=target.stat().st_mtime,
+        )
+        tx.commit()
+
+        patched = target.read_text(encoding="utf-8")
+        ast.parse(patched)
+        self.assertIn('"夏尔维尔火枪"', patched)
+        self.assertIn('"重型胸甲"', patched)
+        self.assertIn("custom_mod_macro(9)", patched)
+        self.assertIn("itp_unique", patched)
+        self.assertIn("thrust_damage(92, blunt)", patched)
+
+        reparsed = {i.id: i for i in parse_items(patched)}
+        self.assertEqual(reparsed["itm_charleville_musket"].price, 680)
+        self.assertEqual(reparsed["itm_charleville_musket"].stats.thrust_damage, 92)
+        self.assertEqual(reparsed["itm_charleville_musket"].stats.thrust_damage_type, "blunt")
+        self.assertEqual(reparsed["itm_charleville_musket"].stats.extra_tokens, ["custom_mod_macro(9)"])
+        self.assertEqual(reparsed["itm_cuirass_heavy"].stats.body_armor, 62)
+
+    def test_compiled_txt_parser_item_kinds1_full_stats_and_damage_decode(self):
+        """验证 item_kinds1.txt 解码类型低字节、护甲、攻速、射速、长度及双伤害位掩码"""
+        # flags = 0x10002 (itp_type_one_handed_wpn=2), thrust = 38 pierce (294), swing = 45 blunt (557)
+        thrust_raw = encode_damage_int(38, "pierce")
+        swing_raw = encode_damage_int(45, "blunt")
+        items_txt = self.root / "item_kinds1_full.txt"
+        items_txt.write_text(
+            "itemsfile version 3\n"
+            "1\n"
+            f" itm_saber_elite 精锐军刀 精锐军刀 1 saber_mesh 0 {0x10002} 999 750 0 1.800000 90 5 10 2 8 120 105 0 98 0 {thrust_raw} {swing_raw}\n",
+            encoding="utf-8",
+        )
+        items = CompiledTxtParser.parse_item_kinds1(items_txt)
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it.item_type, "itp_type_one_handed_wpn")
+        self.assertEqual(it.price, 750)
+        self.assertAlmostEqual(it.stats.weight, 1.8)
+        self.assertEqual(it.stats.abundance, 90)
+        self.assertEqual(it.stats.head_armor, 5)
+        self.assertEqual(it.stats.body_armor, 10)
+        self.assertEqual(it.stats.leg_armor, 2)
+        self.assertEqual(it.stats.difficulty, 8)
+        self.assertEqual(it.stats.hit_points, 120)
+        self.assertEqual(it.stats.spd_rtng, 105)
+        self.assertEqual(it.stats.weapon_length, 98)
+        self.assertEqual((it.stats.thrust_damage, it.stats.thrust_damage_type), (38, "pierce"))
+        self.assertEqual((it.stats.swing_damage, it.stats.swing_damage_type), (45, "blunt"))
+
+    def test_validate_item_stats_overflow_and_anomalies(self):
+        """验证物品数值校验：伤害 8 位溢出 ERROR、负价/负重、远程零射速、武器零伤害 WARNING"""
+        from core.data_models.models import ItemRef
+
+        bad_items = [
+            ItemRef(
+                id="itm_overpowered",
+                display_name="OP Sword",
+                item_type="itp_type_one_handed_wpn",
+                price=-10,
+                stats=ItemStats(weight=-1.0, swing_damage=300, thrust_damage=260),
+            ),
+            ItemRef(
+                id="itm_broken_musket",
+                display_name="Broken Musket",
+                item_type="itp_type_musket",
+                price=100,
+                stats=ItemStats(shoot_speed=0, swing_damage=0, thrust_damage=0),
+            ),
+        ]
+        issues = validate_item_stats(bad_items)
+        self.assertTrue(any(i.severity == "ERROR" and "挥砍伤害" in i.message for i in issues))
+        self.assertTrue(any(i.severity == "ERROR" and "刺击伤害" in i.message for i in issues))
+        self.assertTrue(any(i.severity == "WARNING" and "价格为负数" in i.message for i in issues))
+        self.assertTrue(any(i.severity == "WARNING" and "重量为负数" in i.message for i in issues))
+        self.assertTrue(any(i.severity == "WARNING" and "shoot_speed" in i.message for i in issues))
+        self.assertTrue(any(i.severity == "WARNING" and "伤害均为 0" in i.message for i in issues))
 
 if __name__ == "__main__":
     unittest.main()
