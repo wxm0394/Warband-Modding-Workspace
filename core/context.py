@@ -1,9 +1,8 @@
-import os
 import json
 import subprocess
 from pathlib import Path
-from dataclasses import dataclass, field, asdict
-from typing import Optional, Dict, Any, List
+from dataclasses import dataclass, asdict, fields
+from typing import Optional
 
 COMMON_WARBAND_PATHS = [
     Path.home() / "GOG Games/Mount Blade Warband/game",
@@ -11,6 +10,17 @@ COMMON_WARBAND_PATHS = [
     Path.home() / ".local/share/Steam/steamapps/common/MountBlade Warband",
     Path.home() / ".wine/drive_c/Program Files (x86)/Mount&Blade Warband",
 ]
+
+
+def _find_git_dir_upward(start_path: Path) -> Optional[Path]:
+    """仅从指定目录向上查找 .git（绝不回退到工具自身的 Path.cwd()）。"""
+    cur = start_path.resolve()
+    for candidate in (cur, *cur.parents):
+        git_entry = candidate / ".git"
+        if git_entry.exists():
+            return git_entry
+    return None
+
 
 @dataclass
 class ProjectConfig:
@@ -25,6 +35,7 @@ class ProjectConfig:
     cartographer_command: str = ""
     openbrf_command: str = ""
     backup_dir: str = ".workspace/backups"
+
 
 @dataclass
 class DetectionReport:
@@ -60,7 +71,7 @@ class DetectionReport:
             f"  - item_kinds1.txt  : {'✓' if self.has_item_kinds1_txt else '✗'}",
             f"  - map.txt          : {'✓' if self.has_map_txt else '✗'}",
             f"  - module.ini       : {'✓' if self.has_module_ini else '✗'}",
-            f"  - Git 仓库         : {'✓ (' + self.git_branch + (' dirty' if self.git_dirty else ' clean') + ')' if self.is_git else '✗'}"
+            f"  - Git 仓库         : {'✓ (' + self.git_branch + (' dirty' if self.git_dirty else ' clean') + ')' if self.is_git else '✗'}",
         ]
         return "\n".join(lines)
 
@@ -74,15 +85,19 @@ class ProjectContext:
         self.report = self.detect_environment()
 
     @classmethod
-    def auto_detect(cls, module_dir: str | Path, warband_root: Optional[str | Path] = None, source_dir: Optional[str | Path] = None) -> "ProjectContext":
+    def auto_detect(
+        cls,
+        module_dir: str | Path,
+        warband_root: Optional[str | Path] = None,
+        source_dir: Optional[str | Path] = None,
+    ) -> "ProjectContext":
         m_dir = Path(module_dir).resolve()
-        
+
         # 查找 Warband 根目录
         wb_root = None
         if warband_root and Path(warband_root).exists():
             wb_root = str(Path(warband_root).resolve())
         else:
-            # 尝试向上探测 Modules/ 的上一级
             if m_dir.parent.name.lower() == "modules":
                 wb_root = str(m_dir.parent.parent)
             else:
@@ -92,18 +107,18 @@ class ProjectContext:
                         break
 
         s_dir = str(Path(source_dir).resolve()) if source_dir else None
-        
+
         # 默认启动指令
         launch_cmd = ""
         if wb_root:
             sh_script = Path(wb_root) / "mb_warband.sh"
             game_sh = Path(wb_root) / "game" / "mb_warband.sh"
             if sh_script.exists():
-                launch_cmd = f"bash \"{sh_script}\""
+                launch_cmd = f'bash "{sh_script}"'
             elif game_sh.exists():
-                launch_cmd = f"bash \"{game_sh}\""
+                launch_cmd = f'bash "{game_sh}"'
             else:
-                launch_cmd = f"wine \"{Path(wb_root)/'mb_warband.exe'}\" -module \"{m_dir.name}\""
+                launch_cmd = f'wine "{Path(wb_root) / "mb_warband.exe"}" -module "{m_dir.name}"'
 
         config = ProjectConfig(
             project_name=m_dir.name,
@@ -111,7 +126,7 @@ class ProjectContext:
             module_dir=str(m_dir),
             module_system_dir=s_dir,
             launch_command=launch_cmd,
-            backup_dir=".workspace/backups"
+            backup_dir=".workspace/backups",
         )
         ctx = cls(config)
         ctx.config.source_mode = ctx.report.is_source_ready
@@ -132,19 +147,27 @@ class ProjectContext:
         r.has_map_txt = (m / "map.txt").exists()
         r.has_module_ini = (m / self.config.module_ini).exists()
 
-        # Git 探测
-        git_dir = m / ".git"
-        if not git_dir.exists() and s != m:
-            git_dir = s / ".git"
-        if not git_dir.exists():
-            git_dir = Path.cwd() / ".git"
+        # Git 探测：仅在 Mod 或源码目录树向上查找，不再误探测工作区工具自身仓库
+        git_dir = _find_git_dir_upward(m)
+        if git_dir is None and s != m:
+            git_dir = _find_git_dir_upward(s)
 
-        if git_dir.exists():
+        if git_dir is not None:
             r.is_git = True
             try:
-                branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=git_dir.parent, text=True, stderr=subprocess.DEVNULL).strip()
+                branch = subprocess.check_output(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=git_dir.parent,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
                 r.git_branch = branch
-                status = subprocess.check_output(["git", "status", "--porcelain"], cwd=git_dir.parent, text=True, stderr=subprocess.DEVNULL).strip()
+                status = subprocess.check_output(
+                    ["git", "status", "--porcelain"],
+                    cwd=git_dir.parent,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
                 r.git_dirty = len(status) > 0
             except Exception:
                 r.git_branch = "unknown"
@@ -172,5 +195,9 @@ class ProjectContext:
     @classmethod
     def load(cls, filepath: Path) -> "ProjectContext":
         with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return cls(ProjectConfig(**data))
+            raw_data = json.load(f)
+        valid_keys = {f.name for f in fields(ProjectConfig)}
+        filtered = {k: v for k, v in raw_data.items() if k in valid_keys}
+        ctx = cls(ProjectConfig(**filtered))
+        ctx.config.source_mode = ctx.report.is_source_ready
+        return ctx

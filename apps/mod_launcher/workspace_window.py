@@ -1,4 +1,5 @@
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 from PyQt5.QtWidgets import *
@@ -11,6 +12,28 @@ from core.build_runner.runner import BuildRunner
 from apps.troop_equipment_editor.workbench import TroopEquipmentWorkbench
 from apps.map_editor.map_editor import MapEditor
 
+class BuildWorker(QThread):
+    """后台异步编译线程，避免阻塞 Qt 主事件循环"""
+    line_received = pyqtSignal(str)
+    finished_signal = pyqtSignal(bool, str, list)
+
+    def __init__(self, ctx: ProjectContext, parent=None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def run(self):
+        success, output, errors = BuildRunner.run_build(
+            self.ctx,
+            output_callback=lambda line: self.line_received.emit(line.rstrip()),
+            cancel_event=self._cancel_event,
+        )
+        self.finished_signal.emit(success, output, errors)
+
+
 class WorkspaceWindow(QMainWindow):
     def __init__(self, default_mod_dir: Optional[str] = None):
         super().__init__()
@@ -19,6 +42,7 @@ class WorkspaceWindow(QMainWindow):
 
         self.ctx: Optional[ProjectContext] = None
         self.loc = LocalizationManager()
+        self.build_worker: Optional[BuildWorker] = None
 
         self.init_ui()
 
@@ -68,8 +92,8 @@ class WorkspaceWindow(QMainWindow):
         self.tab_project = self.create_project_tab()
         self.tabs.addTab(self.tab_project, "📁 项目设置")
 
-        # Tab 1: 地图工作台 (嵌入现有 Map Editor)
-        self.map_editor_widget = MapEditor()
+        # Tab 1: 地图工作台 (嵌入现有 Map Editor，共享 ctx 与 loc)
+        self.map_editor_widget = MapEditor(self.ctx, self.loc)
         self.tabs.addTab(self.map_editor_widget, "🗺️ 地图工作台")
 
         # Tab 2: 兵种与装备工作台
@@ -115,7 +139,19 @@ class WorkspaceWindow(QMainWindow):
             target_path = target_path.parent
 
         s_dir = self.txt_source_dir.text().strip() or None
-        self.ctx = ProjectContext.auto_detect(target_path, source_dir=s_dir)
+        cfg_file = target_path / ".workspace_config.json"
+        if cfg_file.exists():
+            try:
+                self.ctx = ProjectContext.load(cfg_file)
+                if s_dir and str(self.ctx.source_path) != str(Path(s_dir).resolve()):
+                    self.ctx.config.module_system_dir = s_dir
+                    self.ctx.source_path = Path(s_dir).resolve()
+                    self.ctx.report = self.ctx.detect_environment()
+                    self.ctx.config.source_mode = self.ctx.report.is_source_ready
+            except Exception:
+                self.ctx = ProjectContext.auto_detect(target_path, source_dir=s_dir)
+        else:
+            self.ctx = ProjectContext.auto_detect(target_path, source_dir=s_dir)
 
         # 1. 更新顶部和项目设置表单
         self.update_header_info()
@@ -134,7 +170,9 @@ class WorkspaceWindow(QMainWindow):
         self.troop_workbench.loc = self.loc
         self.troop_workbench.load_from_context(self.ctx)
 
-        # 4. 主动识别并在地图工作台部署 map.txt 与 parties.txt
+        # 4. 切换 Mod 前先清空旧画布并注入最新 ctx/loc，再按需部署 map.txt 与 parties.txt
+        self.map_editor_widget.clear_project()
+        self.map_editor_widget.bind_context(self.ctx, self.loc)
         map_txt = self.ctx.module_path / "map.txt"
         parties_txt = self.ctx.module_path / "parties.txt"
         loaded_map = False
@@ -338,15 +376,18 @@ class WorkspaceWindow(QMainWindow):
             zh = self.loc_table.item(r, 2).text().lower()
             self.loc_table.setRowHidden(r, not (text in k or text in en or text in zh))
 
-    def save_localization(self):
-        if not self.ctx:
-            QMessageBox.warning(self, "提示", "请先载入 Mod 项目。")
-            return
+    def _sync_loc_table_to_manager(self):
         for r in range(self.loc_table.rowCount()):
             k = self.loc_table.item(r, 0).text()
             en = self.loc_table.item(r, 1).text()
             zh = self.loc_table.item(r, 2).text()
             self.loc.register(k, default_name=en, zh_name=zh)
+
+    def save_localization(self):
+        if not self.ctx:
+            QMessageBox.warning(self, "提示", "请先载入 Mod 项目。")
+            return
+        self._sync_loc_table_to_manager()
         self.loc.save_json(self.ctx.module_path / ".workspace/localization.json")
         QMessageBox.information(self, "本地化保存", "多语言映射表已持久化！")
 
@@ -354,11 +395,13 @@ class WorkspaceWindow(QMainWindow):
         if not self.ctx:
             QMessageBox.warning(self, "提示", "请先载入 Mod 项目。")
             return
+        self._sync_loc_table_to_manager()
         target_dir = self.ctx.module_path / "languages/cns"
-        self.loc.export_warband_csv("trp_", target_dir / "troops.csv", lang="zh_CN")
-        self.loc.export_warband_csv("itm_", target_dir / "item_kinds.csv", lang="zh_CN")
-        self.loc.export_warband_csv("p_", target_dir / "parties.csv", lang="zh_CN")
-        QMessageBox.information(self, "导出成功", f"已在 {target_dir} 生成 troops.csv, item_kinds.csv, parties.csv！")
+        backup_dir = self.ctx.backup_path
+        self.loc.export_warband_csv("trp_", target_dir / "troops.csv", lang="zh_CN", backup_dir=backup_dir)
+        self.loc.export_warband_csv("itm_", target_dir / "item_kinds.csv", lang="zh_CN", backup_dir=backup_dir)
+        self.loc.export_warband_csv("p_", target_dir / "parties.csv", lang="zh_CN", backup_dir=backup_dir)
+        QMessageBox.information(self, "导出成功", f"已在 {target_dir} 事务安全生成 troops.csv, item_kinds.csv, parties.csv！")
 
     # ==========================
     # Tab 4: 构建与测试
@@ -373,6 +416,12 @@ class WorkspaceWindow(QMainWindow):
         self.btn_run_build.setStyleSheet("font-weight: bold; padding: 8px 16px; background-color: #1e66f5; color: white;")
         self.btn_run_build.clicked.connect(self.trigger_build)
         btn_bar.addWidget(self.btn_run_build)
+
+        self.btn_cancel_build = QPushButton("⏹ 取消编译")
+        self.btn_cancel_build.setEnabled(False)
+        self.btn_cancel_build.setStyleSheet("font-weight: bold; padding: 8px 14px;")
+        self.btn_cancel_build.clicked.connect(self.cancel_build)
+        btn_bar.addWidget(self.btn_cancel_build)
 
         self.btn_launch = QPushButton("▶ 启动 Warband 快速测试")
         self.btn_launch.setStyleSheet("font-weight: bold; padding: 8px 16px; background-color: #40a02b; color: white;")
@@ -399,21 +448,71 @@ class WorkspaceWindow(QMainWindow):
         if not self.ctx:
             QMessageBox.warning(self, "提示", "请先在项目设置中选择并载入 Mod！")
             return
+        if self.build_worker is not None and self.build_worker.isRunning():
+            return
         self.build_log.clear()
-        self.build_log.append(">>> 开始编译 Module System...\n")
-        QApplication.processEvents()
+        self.build_log.append(">>> 开始后台编译 Module System...\n")
+        self.btn_run_build.setEnabled(False)
+        self.btn_cancel_build.setEnabled(True)
 
-        success, output, errors = BuildRunner.run_build(
-            self.ctx,
-            output_callback=lambda line: (self.build_log.append(line.rstrip()), QApplication.processEvents())
-        )
+        self.build_worker = BuildWorker(self.ctx, self)
+        self.build_worker.line_received.connect(self.build_log.append)
+        self.build_worker.finished_signal.connect(self.on_build_finished)
+        self.build_worker.start()
+
+    def cancel_build(self):
+        if self.build_worker is not None and self.build_worker.isRunning():
+            self.build_worker.cancel()
+            self.btn_cancel_build.setEnabled(False)
+
+    def on_build_finished(self, success: bool, output: str, errors: list):
+        self.btn_run_build.setEnabled(True)
+        self.btn_cancel_build.setEnabled(False)
         if success:
             self.build_log.append("\n✅ 编译圆满完成！TXT 数据已同步更新至 Mod 目录。")
             QMessageBox.information(self, "编译成功", "Module System 编译成功！")
         else:
             self.build_log.append(f"\n❌ 编译失败，发现 {len(errors)} 处错误定位。")
-            err_details = "\n".join([f"- {e['file']} (第 {e['line']} 行)" for e in errors])
+            err_details = "\n".join([
+                f"- {e['file']} (第 {e['line']} 行){(': ' + e['message']) if e.get('message') else ''}"
+                for e in errors
+            ]) or "请查看编译输出日志。"
             QMessageBox.critical(self, "编译失败", f"编译进程异常退出:\n{err_details}")
+
+    def closeEvent(self, event):
+        if self.build_worker is not None and self.build_worker.isRunning():
+            self.build_worker.cancel()
+            self.build_worker.wait(1500)
+        dirty_parts = []
+        if getattr(self.map_editor_widget, 'is_modified', False):
+            dirty_parts.append("地图/据点工作台")
+        if getattr(self.troop_workbench, 'modified_troops', None):
+            dirty_parts.append("兵种与装备工作台")
+
+        if not dirty_parts:
+            event.accept()
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "未保存修改提示",
+            f"以下工作台尚有未保存的修改：{'、'.join(dirty_parts)}。\n是否在退出前保存？",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if reply == QMessageBox.Save:
+            if getattr(self.map_editor_widget, 'is_modified', False):
+                self.map_editor_widget.save_all()
+            if getattr(self.troop_workbench, 'modified_troops', None):
+                self.troop_workbench.save_changes()
+            if getattr(self.map_editor_widget, 'is_modified', False) or getattr(self.troop_workbench, 'modified_troops', None):
+                event.ignore()
+            else:
+                event.accept()
+        elif reply == QMessageBox.Discard:
+            event.accept()
+        else:
+            event.ignore()
 
     def trigger_launch(self):
         if not self.ctx:
