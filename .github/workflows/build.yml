@@ -34,10 +34,10 @@ jobs:
           pip install PyQt5 pytest
 
       - name: Run core regression tests
-        run: pytest -v tests/regression/test_shared_core.py
+        run: python -m pytest -v tests/regression/test_shared_core.py
 
       - name: Run GUI regression tests
-        run: QT_QPA_PLATFORM=offscreen xvfb-run -a pytest -v tests/regression/test_map_party_icons.py
+        run: QT_QPA_PLATFORM=offscreen xvfb-run -a python -m pytest -v tests/regression/test_map_party_icons.py
 
   build-windows:
     needs: [test]
