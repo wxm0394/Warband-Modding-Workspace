@@ -9,15 +9,32 @@ excludes = [
     'PyQt5.QtQuick', 'PyQt5.QtQml', 'PyQt5.QtDesigner', 'PyQt5.QtSql',
     'PyQt5.QtNetwork', 'PyQt5.QtTest', 'PyQt5.QtSensors', 'PyQt5.QtSerialPort',
     'PyQt5.QtLocation', 'PyQt5.QtPositioning', 'PyQt5.QtMultimedia',
-    'tkinter', 'unittest', 'email', 'http', 'xml', 'pydoc'
+    'tkinter', 'unittest', 'pydoc',
+]
+
+hiddenimports = [
+    'core',
+    'core.context',
+    'core.data_models.models',
+    'core.backup_diff.transaction',
+    'core.build_runner.runner',
+    'core.compiled_txt_parser.txt_parser',
+    'core.compiled_txt_parser.scripts_patcher',
+    'core.localization.manager',
+    'core.module_source_parser.parser',
+    'core.module_source_parser.writer',
+    'core.validation.cross_validator',
+    'apps.mod_launcher.workspace_window',
+    'apps.map_editor.map_editor',
+    'apps.troop_equipment_editor.workbench',
 ]
 
 a = Analysis(
-    ['map_editor.py'],
-    pathex=[],
+    ['workspace.py'],
+    pathex=['.'],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -36,7 +53,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='WarbandMapEditor',
+    name='WarbandModdingWorkspace',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

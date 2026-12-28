@@ -1,37 +1,44 @@
-# Warband Map & Party Editor
+# Warband Modding Workspace
 
-A lightweight visual editor for *Mount & Blade: Warband* overworld maps (`map.txt`) and parties (`parties.txt`).
+A modular desktop workspace for *Mount & Blade: Warband* module development, combining a visual overworld map & party editor, a Module System / compiled TXT troop & equipment workbench, localization manager, and build/launch runner.
 
-Compatible with Native and various community modules (e.g., 1257 AD, 1815, Custom/Naval mods).
+Compatible with Native and community modules (e.g., 1257 AD, 1815, Custom/Naval mods).
 
-## Features
+## Modules & Features
 
-- **Mesh Rendering**: Direct parsing and rendering of `map.txt` vertices and faces.
-- **Terrain Types**: Supports all 16 engine terrain types, including deep ocean.
-- **Editing Tools**:
-  - **Party Positioning**: Select and reposition settlements and spawns directly on the map.
-  - **Brush**: Multi-radius terrain painting with spatial indexing.
-  - **Fill**: Topology-based flood fill for connected terrain regions.
-  - **Picker**: Sample terrain material directly from mesh faces.
-  - **Pan & Zoom**: Smooth canvas navigation and viewport reset.
-- **Undo / Redo**: Operation history stack (`Ctrl+Z` / `Ctrl+Y`).
-- **File Safety**: In-place updates for `map.txt` and `parties.txt` preserving original structure and encodings.
-- **Export**: Render and export the current map view to PNG or JPG.
+- **Project Launcher (`apps/mod_launcher`)**: Auto-detects Module System (`module_*.py`) vs. compiled TXT (`*.txt`) mode, Git status, and Warband paths.
+- **Map & Party Editor (`apps/map_editor`)**:
+  - Direct parsing and rendering of `map.txt` meshes across all 16 engine terrain types (`header_terrain_types.py`).
+  - Interactive party positioning, bridge heading rotation, faction/icon editing (including 64-bit `scripts.txt` tag sync), terrain brush, topology flood fill, picker, mesh subdivision, undo/redo, and map/CSV export.
+- **Troop & Equipment Workbench (`apps/troop_equipment_editor`)**:
+  - AST-based in-place editing of `module_troops.py` equipment lists (preserving formatting, UTF-8 names, and `(itm_*, imod_*)` modifiers) with diff preview and atomic transactional backups.
+  - Cross-reference validation for missing item references and weapon/ammo mismatches.
+- **Localization Center & Build Runner (`core/`)**:
+  - Import/export Warband `languages/<lang>/*.csv` (`id|translation`) files.
+  - One-click Module System compilation and game launch.
 
 ## Installation & Usage
 
 ### Standalone Executable (No Python Required)
-Download the prebuilt single-file binary for Windows or Linux directly from the [Releases](https://github.com/wxm0394/map-editor/releases) page and run it.
+Download the prebuilt single-file binary for Windows or Linux from the [Releases](https://github.com/wxm0394/Warband-Modding-Workspace/releases) page and run `WarbandModdingWorkspace`.
 
 ### Running from Source
-Requires Python 3.8+ and PyQt5:
+Requires Python 3.10+ and PyQt5:
 
 ```bash
 pip install PyQt5
-python3 map_editor.py
+python3 workspace.py
 ```
 
-## Controls & Shortcuts
+### Running Tests & Building Locally
+
+```bash
+pip install pytest PyQt5 pyinstaller
+pytest -v tests/regression/test_shared_core.py
+pyinstaller workspace.spec
+```
+
+## Map Editor Shortcuts
 
 | Action | Shortcut |
 |---|---|

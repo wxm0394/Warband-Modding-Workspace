@@ -78,7 +78,9 @@ class TroopEquipmentWorkbench(QWidget):
         self.txt_troop_id = QLineEdit()
         self.txt_troop_id.setReadOnly(True)
         self.txt_troop_name = QLineEdit()
+        self.txt_troop_name.setReadOnly(True)
         self.txt_troop_plural = QLineEdit()
+        self.txt_troop_plural.setReadOnly(True)
         self.txt_troop_flags = QLineEdit()
         self.txt_troop_flags.setReadOnly(True)
 
@@ -143,6 +145,7 @@ class TroopEquipmentWorkbench(QWidget):
         self.item_table.setHorizontalHeaderLabels(["物品 ID", "默认英文名", "本地化 (中文)"])
         self.item_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.item_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.item_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.item_table.doubleClicked.connect(self.add_selected_item_to_troop)
         bot_layout.addWidget(self.item_table)
 
@@ -315,6 +318,9 @@ class TroopEquipmentWorkbench(QWidget):
             QMessageBox.warning(self, f"发现 {len(issues)} 项异常", msg)
 
     def preview_diff(self):
+        if not self.ctx:
+            QMessageBox.warning(self, "提示", "请先载入 Mod 项目。")
+            return
         if not self.modified_troops:
             QMessageBox.information(self, "提示", "当前没有做任何未保存的修改。")
             return
@@ -323,13 +329,20 @@ class TroopEquipmentWorkbench(QWidget):
             return
 
         t_file = self.ctx.get_source_file("module_troops.py")
-        tx = save_troops_transaction(
-            file_path=t_file,
-            modified_troops=list(self.modified_troops.values()),
-            backup_dir=self.ctx.backup_path,
-            original_mtime=self.file_mtime
-        )
-        diff_text = tx.get_diff()
+        if not t_file or not t_file.exists():
+            QMessageBox.critical(self, "预览失败", "未找到 module_troops.py。")
+            return
+        try:
+            tx = save_troops_transaction(
+                file_path=t_file,
+                modified_troops=list(self.modified_troops.values()),
+                backup_dir=self.ctx.backup_path,
+                original_mtime=self.file_mtime
+            )
+            diff_text = tx.get_diff()
+        except Exception as e:
+            QMessageBox.critical(self, "预览失败", f"生成 Diff 出错: {e}")
+            return
         
         dlg = QDialog(self)
         dlg.setWindowTitle("修改 Diff 预览")
@@ -346,6 +359,9 @@ class TroopEquipmentWorkbench(QWidget):
         dlg.exec_()
 
     def save_changes(self):
+        if not self.ctx:
+            QMessageBox.warning(self, "提示", "请先载入 Mod 项目。")
+            return
         if not self.modified_troops:
             QMessageBox.information(self, "提示", "无修改需要保存。")
             return
@@ -355,6 +371,11 @@ class TroopEquipmentWorkbench(QWidget):
             return
 
         t_file = self.ctx.get_source_file("module_troops.py")
+        if not t_file or not t_file.exists():
+            QMessageBox.critical(self, "保存失败", "未找到 module_troops.py。")
+            return
+
+        selected_id = self.selected_troop.id if self.selected_troop else None
         try:
             tx = save_troops_transaction(
                 file_path=t_file,
@@ -366,6 +387,11 @@ class TroopEquipmentWorkbench(QWidget):
             tx.commit()
             self.file_mtime = t_file.stat().st_mtime
             self.modified_troops.clear()
+            # 重新解析源码以刷新所有兵种的 AST 坐标，防止连续二次保存错位
+            self.troops = parse_troops(t_file.read_text(encoding="utf-8", errors="replace"))
+            if selected_id:
+                self.selected_troop = next((t for t in self.troops if t.id == selected_id), None)
+                self.refresh_equipment_list()
             QMessageBox.information(self, "成功", "兵种装备已安全原子保存，并已在 .workspace/backups 中生成备份！")
         except Exception as e:
             QMessageBox.critical(self, "保存失败", f"保存出错: {e}")

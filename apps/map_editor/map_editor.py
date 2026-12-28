@@ -3,6 +3,15 @@ import sys
 import os
 import math
 import re
+from collections import deque
+from pathlib import Path
+from core.backup_diff.transaction import Transaction, ConcurrencyConflictError
+from core.validation.cross_validator import CrossReferenceValidator
+from core.compiled_txt_parser.scripts_patcher import (
+    decode_faction_operand,
+    encode_faction_operand,
+    parse_scripts_center_factions,
+)
 
 # ==================== Linux DRM / NVIDIA 驱动崩溃防御 ====================
 # 强制 PyQt5 使用纯 CPU 软件光栅引擎，禁用 DRI3/GLX 硬件探测与设备打开
@@ -15,8 +24,6 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 
-# 强制开启软件 OpenGL
-QCoreApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)
 
 
 # 16 种原生 Warband 大地图地形材质 (严格遵循 header_terrain_types.py 引擎标准)
@@ -606,6 +613,8 @@ class MapView(QGraphicsView):
             self.setCursor(Qt.ArrowCursor)
             event.accept()
             return
+        if event.button() == Qt.LeftButton:
+            self.editor.handle_tool_release()
         super().mouseReleaseEvent(event)
 
 
@@ -679,11 +688,22 @@ class PalettePopup(QWidget):
 
 
 class MapEditor(QMainWindow):
-    def __init__(self):
+    def __init__(self, ctx=None, loc=None):
         super().__init__()
+        self.ctx = ctx
+        self.loc = loc
         self.parties = []
         self.original_parties_lines = []
         self.parties_filepath = ""
+        self.parties_mtime = None
+        self.scripts_filepath = ""
+        self.scripts_lines = []
+        self.scripts_ops_line_idx = None
+        self.script_ops = []
+        self.party_faction_indices = {}
+        self.scripts_dirty = False
+        self.scripts_mtime = None
+        self.map_mtime = None
         
         self.vertices = []
         self.faces = []
@@ -705,6 +725,7 @@ class MapEditor(QMainWindow):
         
         self.undo_stack = []
         self.redo_stack = []
+        self._active_stroke = None  # 笔刷单次拖拽合并撤销缓存 {face_idx: old_terrain}
         
         self.id_map_image = None
         self.visual_image = None
@@ -807,6 +828,13 @@ class MapEditor(QMainWindow):
         self.btn_redo.setToolTip("重做 (Ctrl+Y)")
         self.btn_redo.clicked.connect(self.redo)
         left_layout.addWidget(self.btn_redo)
+
+        self.btn_validate_parties = QToolButton()
+        self.btn_validate_parties.setText("🔍")
+        self.btn_validate_parties.setFont(QFont("Arial", 13))
+        self.btn_validate_parties.setToolTip("校验据点坐标与阵营引用")
+        self.btn_validate_parties.clicked.connect(self.validate_parties)
+        left_layout.addWidget(self.btn_validate_parties)
         
         self.top_toolbar.addWidget(left_pill)
         
@@ -1657,6 +1685,88 @@ class MapEditor(QMainWindow):
         image.save(filepath)
         QMessageBox.information(self, "导出成功", f"势力据点坐标分布图已保存至:\n{filepath}")
 
+    def bind_context(self, ctx, loc=None):
+        self.ctx = ctx
+        self.loc = loc
+
+    def clear_project(self):
+        """切换 Mod 时彻底清空旧地图画布、据点列表与修改状态"""
+        self.vertices = []
+        self.faces = []
+        self.adj = []
+        self.spatial_grid = {}
+        self.map_filepath = ""
+        self.map_mtime = None
+
+        self.parties = []
+        self.original_parties_lines = []
+        self.parties_filepath = ""
+        self.parties_mtime = None
+
+        self.scripts_filepath = ""
+        self.scripts_lines = []
+        self.scripts_ops_line_idx = None
+        self.script_ops = []
+        self.party_faction_indices = {}
+        self.scripts_dirty = False
+        self.scripts_mtime = None
+
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.is_modified = False
+        self.current_selected_party = None
+
+        if hasattr(self, 'map_pixmap_item') and self.map_pixmap_item:
+            self.scene.removeItem(self.map_pixmap_item)
+            self.map_pixmap_item = None
+        self.map_pixmap = None
+        self.id_map_image = None
+        for item in self.party_items.values():
+            self.scene.removeItem(item)
+        self.party_items.clear()
+        if hasattr(self, 'list_widget'):
+            self.list_widget.clear()
+        if hasattr(self, 'party_properties_panel'):
+            self.party_properties_panel.hide()
+        if hasattr(self, 'lbl_party_stats'):
+            self.lbl_party_stats.setText("显示: 0 / 0 (隐匿 0)")
+
+    def get_localized_party_name(self, party):
+        base = party.get('display_name', party.get('name', party.get('id', '')))
+        if self.loc and party.get('category') not in ('bridge', 'spawn_point', 'hidden_system'):
+            return self.loc.get_display_name(party['id'], base, mode="both")
+        return base
+
+    def validate_parties(self):
+        if not self.parties:
+            QMessageBox.information(self, "据点校验", "尚未加载据点数据。")
+            return
+        known_factions = set(self.faction_names.keys()) if hasattr(self, 'faction_names') else set()
+        validator = CrossReferenceValidator(known_factions=known_factions)
+        visible_parties = [p for p in self.parties if p.get('category') != 'hidden_system']
+        coords_map = {p['id']: (p['x'], p['y']) for p in visible_parties}
+        issues = []
+        for p in visible_parties:
+            issues.extend(validator.validate_party_coordinates(p['id'], p['x'], p['y'], coords_map))
+            if known_factions:
+                issues.extend(validator.validate_party_faction(p['id'], str(p.get('faction_id', '0'))))
+
+        if not issues:
+            QMessageBox.information(self, "据点校验通过", f"已检查 {len(visible_parties)} 个可见据点，未发现虚空点、坐标重叠或非法阵营引用！")
+            return
+
+        # 高亮并定位第一个问题据点
+        first_item = self.party_items.get(issues[0].target_id)
+        if first_item:
+            self.scene.clearSelection()
+            first_item.setSelected(True)
+            self.view.centerOn(first_item)
+
+        lines = [f"[{i.severity}] {i.target_id}: {i.message}" for i in issues[:30]]
+        if len(issues) > 30:
+            lines.append(f"...及其他 {len(issues) - 30} 项异常")
+        QMessageBox.warning(self, f"发现 {len(issues)} 项据点异常", "\n".join(lines))
+
     def export_coordinate_csv(self):
         if not self.parties:
             QMessageBox.warning(self, "提示", "尚未加载据点数据，无法导出。")
@@ -1674,12 +1784,12 @@ class MapEditor(QMainWindow):
         import csv
         with open(filepath, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["id", "name", "display_name", "category", "faction", "x", "y", "angle_deg", "angle_rad"])
+            writer.writerow(["id", "name", "display_name", "category", "faction_id", "faction_name", "x", "y", "angle_deg", "angle_rad"])
             for p in self.parties:
                 deg = math.degrees(p.get('angle', 0.0))
                 writer.writerow([
-                    p['id'], p['name'], p.get('display_name', p['name']),
-                    p.get('category', 'special_scene'), p.get('faction', ''),
+                    p['id'], p['name'], self.get_localized_party_name(p),
+                    p.get('category', 'special_scene'), p.get('faction_id', ''), p.get('faction_name', ''),
                     p['x'], p['y'], f"{deg:.2f}", f"{p.get('angle', 0.0):.6f}"
                 ])
 
@@ -1707,11 +1817,26 @@ class MapEditor(QMainWindow):
             if f_idx >= 0:
                 self.apply_flood_fill(f_idx)
         elif self.active_tool == "pencil":
+            self._active_stroke = {}
             self.apply_pencil(scene_pos)
-            
+
     def handle_tool_drag(self, scene_pos):
         if self.active_tool == "pencil":
+            if self._active_stroke is None:
+                self._active_stroke = {}
             self.apply_pencil(scene_pos)
+
+    def handle_tool_release(self):
+        if self._active_stroke:
+            record = [
+                (f_idx, old_t, self.faces[f_idx]['terrain'])
+                for f_idx, old_t in self._active_stroke.items()
+                if 0 <= f_idx < len(self.faces) and self.faces[f_idx]['terrain'] != old_t
+            ]
+            if record:
+                self.undo_stack.append(record)
+                self.redo_stack.clear()
+        self._active_stroke = None
 
     def apply_pencil(self, scene_pos):
         radius = self.spin_brush.value()
@@ -1743,12 +1868,12 @@ class MapEditor(QMainWindow):
         target_t = self.faces[start_idx]['terrain']
         if target_t == self.selected_terrain: return
         
-        q = [start_idx]
-        visited = set([start_idx])
+        q = deque([start_idx])
+        visited = {start_idx}
         to_paint = []
         
         while q:
-            curr = q.pop(0)
+            curr = q.popleft()
             to_paint.append(curr)
             for nbr in self.adj[curr]:
                 if nbr not in visited and self.faces[nbr]['terrain'] == target_t:
@@ -1767,7 +1892,10 @@ class MapEditor(QMainWindow):
         
         for idx in indices:
             old_t = self.faces[idx]['terrain']
-            record.append((idx, old_t, terrain))
+            if self._active_stroke is not None:
+                self._active_stroke.setdefault(idx, old_t)
+            else:
+                record.append((idx, old_t, terrain))
             self.faces[idx]['terrain'] = terrain
             v1 = self.vertices[self.faces[idx]['v1']]
             v2 = self.vertices[self.faces[idx]['v2']]
@@ -1779,8 +1907,9 @@ class MapEditor(QMainWindow):
             
         painter.end()
         self.map_pixmap_item.setPixmap(self.map_pixmap)
-        self.undo_stack.append(record)
-        self.redo_stack.clear()
+        if self._active_stroke is None and record:
+            self.undo_stack.append(record)
+            self.redo_stack.clear()
 
     def load_maptxt(self, filepath=None):
         if not filepath:
@@ -1834,35 +1963,49 @@ class MapEditor(QMainWindow):
         self.status_bar.showMessage("构建地块相邻拓扑关系 (支持智能区域填充)...")
         QApplication.processEvents()
         
+        self._rebuild_adjacency()
+                
+        self.map_filepath = filepath
+        self.map_mtime = os.path.getmtime(filepath)
+        self.build_map_images()
+        self.status_bar.showMessage(f"成功载入 map.txt: {num_verts} 顶点, {num_faces} 面片。已全面适配 16 种生态地形。")
+
+    def _rebuild_adjacency(self):
+        num_faces = len(self.faces)
         self.adj = [[] for _ in range(num_faces)]
         edge_to_faces = {}
         for i, f in enumerate(self.faces):
-            edges = [tuple(sorted((f['v1'], f['v2']))), tuple(sorted((f['v2'], f['v3']))), tuple(sorted((f['v3'], f['v1'])))]
+            edges = [
+                tuple(sorted((f['v1'], f['v2']))),
+                tuple(sorted((f['v2'], f['v3']))),
+                tuple(sorted((f['v3'], f['v1']))),
+            ]
             for e in edges:
-                if e not in edge_to_faces: edge_to_faces[e] = []
+                if e not in edge_to_faces:
+                    edge_to_faces[e] = []
                 edge_to_faces[e].append(i)
         for faces_on_edge in edge_to_faces.values():
             if len(faces_on_edge) == 2:
                 f1, f2 = faces_on_edge
                 self.adj[f1].append(f2)
                 self.adj[f2].append(f1)
-                
-        self.map_filepath = filepath
-        self.build_map_images()
-        self.status_bar.showMessage(f"成功载入 map.txt: {num_verts} 顶点, {num_faces} 面片。已全面适配 16 种生态地形。")
 
     def build_map_images(self):
         self.status_bar.showMessage("渲染大地图网格中...")
         QApplication.processEvents()
         
+        if not self.vertices:
+            return
         self.min_x = min(v[0] for v in self.vertices)
         self.max_x = max(v[0] for v in self.vertices)
         self.min_y = min(v[1] for v in self.vertices)
         self.max_y = max(v[1] for v in self.vertices)
         
-        self.scale_factor = 4.0
-        self.img_width = int((self.max_x - self.min_x) * self.scale_factor)
-        self.img_height = int((self.max_y - self.min_y) * self.scale_factor)
+        # 自适应画布缩放：限制最大边长不超过 4096px，防止超大地图（如 1257 AD / 1815）OOM
+        max_span = max(self.max_x - self.min_x, self.max_y - self.min_y, 1.0)
+        self.scale_factor = min(4.0, 4096.0 / max_span)
+        self.img_width = max(1, int((self.max_x - self.min_x) * self.scale_factor))
+        self.img_height = max(1, int((self.max_y - self.min_y) * self.scale_factor))
         
         self.id_map_image = QImage(self.img_width, self.img_height, QImage.Format_RGB32)
         self.id_map_image.fill(0xFFFFFF)
@@ -1930,22 +2073,23 @@ class MapEditor(QMainWindow):
             except Exception as e:
                 print("解析 factions.txt 失败:", e)
 
-        # [INJECTED] Read scripts.txt
+        # 读取 scripts.txt 中 game_start 的据点初始阵营分配 (精确 64 位 Tag 位运算)
         self.scripts_filepath = os.path.join(os.path.dirname(filepath), "scripts.txt")
+        self.scripts_lines = []
+        self.scripts_ops_line_idx = None
         self.script_ops = []
         self.party_faction_indices = {}
+        self.scripts_dirty = False
+        self.scripts_mtime = None
         if os.path.exists(self.scripts_filepath):
-            with open(self.scripts_filepath, 'r') as f:
+            self.scripts_mtime = os.path.getmtime(self.scripts_filepath)
+            with open(self.scripts_filepath, 'r', encoding='utf-8', errors='replace') as f:
                 self.scripts_lines = f.readlines()
-            if len(self.scripts_lines) > 3:
-                self.script_ops = self.scripts_lines[3].strip().split()
-                for k in range(len(self.script_ops)):
-                    if self.script_ops[k] == '1' and k+4 < len(self.script_ops):
-                        if self.script_ops[k+1] == '3' and self.script_ops[k+2].startswith('93674872249306'):
-                            c_val = int(self.script_ops[k+3])
-                            if c_val >= 648518346341351424:
-                                p_idx = c_val - 648518346341351424
-                                self.party_faction_indices[p_idx] = k+4
+            (
+                self.scripts_ops_line_idx,
+                self.script_ops,
+                self.party_faction_indices,
+            ) = parse_scripts_center_factions(self.scripts_lines)
 
                 
         # 尝试读取同级目录下的 map_icons.txt
@@ -2014,8 +2158,9 @@ class MapEditor(QMainWindow):
             true_faction_id = parts[8]
             if p_idx in self.party_faction_indices:
                 fac_val = self.script_ops[self.party_faction_indices[p_idx]]
-                if fac_val.startswith("432345564227567"):
-                    true_faction_id = fac_val.replace("432345564227567", "")
+                decoded_fac = decode_faction_operand(fac_val)
+                if decoded_fac is not None:
+                    true_faction_id = str(decoded_fac)
 
             p = {
                 'index': i,
@@ -2038,6 +2183,7 @@ class MapEditor(QMainWindow):
             self.parties.append(p)
 
         self.parties_filepath = filepath
+        self.parties_mtime = os.path.getmtime(filepath)
         self.update_party_list()
         self.draw_parties()
         hidden_count = sum(1 for p in self.parties if p.get('category') == 'hidden_system')
@@ -2071,12 +2217,13 @@ class MapEditor(QMainWindow):
             if selected_cat != 'all' and cat != selected_cat:
                 continue
             # 搜索文本过滤
-            full_str = f"{p['display_name']} {p['id']} {p['name']}".lower()
+            loc_display = self.get_localized_party_name(p)
+            full_str = f"{loc_display} {p['display_name']} {p['id']} {p['name']}".lower()
             if search_text and (search_text not in full_str):
                 continue
 
             visible_count += 1
-            item = QListWidgetItem(f"{p['display_name']} ({p['id']})")
+            item = QListWidgetItem(f"{loc_display} ({p['id']})")
             item.setData(Qt.UserRole, p['id'])
 
             # 赋予 18x18 拿战风格迷你矢量图标
@@ -2161,8 +2308,15 @@ class MapEditor(QMainWindow):
         new_name = text.strip()
         if not new_name:
             return
+        raw_orig = self.current_selected_party.get('name', '')
         self.current_selected_party['display_name'] = new_name
-        self.current_selected_party['parts'][4] = new_name.replace(' ', '_')
+        sanitized = new_name.replace(' ', '_')
+        if raw_orig.startswith('{!}') and not sanitized.startswith('{!}'):
+            # 保留引擎隐藏/桥梁前缀，防止误把装饰文本写坏 parties.txt
+            if self.current_selected_party.get('category') in ('bridge', 'spawn_point', 'hidden_system'):
+                sanitized = '{!}' + sanitized.lstrip('桥梁#隐匿[] ')
+        self.current_selected_party['name'] = sanitized
+        self.current_selected_party['parts'][4] = sanitized
         self.is_modified = True
         
         target_item = self.party_items.get(self.current_selected_party['id'])
@@ -2187,11 +2341,12 @@ class MapEditor(QMainWindow):
             self.current_selected_party['faction_name'] = faction_name
             self.current_selected_party['parts'][8] = faction_id
 
-            # [INJECTED] Update scripts
+            # 同步更新 scripts.txt 中 game_start 对应的 64 位 tag_faction 操作数
             p_idx = self.current_selected_party.get('p_idx')
             if hasattr(self, 'party_faction_indices') and p_idx in self.party_faction_indices:
                 fac_token_idx = self.party_faction_indices[p_idx]
-                self.script_ops[fac_token_idx] = "432345564227567" + faction_id
+                self.script_ops[fac_token_idx] = encode_faction_operand(int(faction_id))
+                self.scripts_dirty = True
 
             self.is_modified = True
             self.update_status(f"已修改据点 {self.current_selected_party['display_name']} 阵营为 {faction_name}")
@@ -2365,8 +2520,14 @@ class MapEditor(QMainWindow):
     def update_status(self, msg):
         self.status_bar.showMessage(msg)
         
+    def _get_backup_dir(self, fallback_filepath):
+        if self.ctx is not None:
+            return self.ctx.backup_path
+        return Path(fallback_filepath).resolve().parent / ".workspace" / "backups"
+
     def save_all(self):
         try:
+            saved_files = []
             if self.map_filepath and self.faces:
                 lines = [f"{len(self.vertices)}\n"]
                 for v in self.vertices:
@@ -2376,9 +2537,18 @@ class MapEditor(QMainWindow):
                     parts = f['orig_parts']
                     parts[0] = str(f['terrain'])
                     lines.append(" ".join(parts) + "\n")
-                with open(self.map_filepath, 'w') as fh:
-                    fh.writelines(lines)
-                    
+                map_path = Path(self.map_filepath)
+                tx_map = Transaction(
+                    target_file=map_path,
+                    new_content="".join(lines),
+                    description="地图工作台保存 map.txt",
+                    backup_dir=self._get_backup_dir(self.map_filepath),
+                    original_mtime=self.map_mtime,
+                )
+                tx_map.commit()
+                self.map_mtime = os.path.getmtime(self.map_filepath)
+                saved_files.append("map.txt")
+
             if self.parties_filepath and self.original_parties_lines:
                 for p in self.parties:
                     parts = p['parts']
@@ -2389,19 +2559,45 @@ class MapEditor(QMainWindow):
                     if 'angle' in p and p['index'] + 1 < len(self.original_parties_lines):
                         self.original_parties_lines[p['index'] + 1] = f"{p['angle']:.6f}\n"
 
-                with open(self.parties_filepath, 'w', encoding='utf-8') as f:
-                    f.writelines(self.original_parties_lines)
+                parties_path = Path(self.parties_filepath)
+                tx_parties = Transaction(
+                    target_file=parties_path,
+                    new_content="".join(self.original_parties_lines),
+                    description="地图工作台保存 parties.txt",
+                    backup_dir=self._get_backup_dir(self.parties_filepath),
+                    original_mtime=self.parties_mtime,
+                )
+                tx_parties.commit()
+                self.parties_mtime = os.path.getmtime(self.parties_filepath)
+                saved_files.append("parties.txt")
 
-            # [INJECTED] Save scripts.txt
-            if hasattr(self, 'scripts_filepath') and hasattr(self, 'script_ops') and self.script_ops:
-                self.scripts_lines[3] = " " + " ".join(self.script_ops) + " \n"
-                with open(self.scripts_filepath, 'w') as f:
-                    f.writelines(self.scripts_lines)
+            # 仅在据点阵营有实际修改时走事务写回 scripts.txt
+            if (
+                self.scripts_dirty
+                and self.scripts_filepath
+                and self.scripts_ops_line_idx is not None
+                and self.script_ops
+            ):
+                self.scripts_lines[self.scripts_ops_line_idx] = " " + " ".join(self.script_ops) + " \n"
+                scripts_path = Path(self.scripts_filepath)
+                tx_scripts = Transaction(
+                    target_file=scripts_path,
+                    new_content="".join(self.scripts_lines),
+                    description="地图工作台同步据点阵营至 scripts.txt",
+                    backup_dir=self._get_backup_dir(self.scripts_filepath),
+                    original_mtime=self.scripts_mtime,
+                )
+                tx_scripts.commit()
+                self.scripts_mtime = os.path.getmtime(self.scripts_filepath)
+                self.scripts_dirty = False
+                saved_files.append("scripts.txt")
 
-                    
             self.is_modified = False
-            QMessageBox.information(self, "保存成功", "map.txt 与 parties.txt 已成功精确写回！")
-            self.status_bar.showMessage("已保存所有修改。")
+            names = "、".join(saved_files) if saved_files else "文件"
+            QMessageBox.information(self, "保存成功", f"{names} 已通过原子事务安全保存，并自动生成备份！")
+            self.status_bar.showMessage(f"已安全保存: {names}。")
+        except ConcurrencyConflictError as ce:
+            QMessageBox.warning(self, "并发冲突保护", str(ce))
         except Exception as e:
             QMessageBox.critical(self, "错误", f"保存失败:\n{str(e)}")
 
@@ -2469,30 +2665,19 @@ class MapEditor(QMainWindow):
             if (gx, gy) not in self.spatial_grid: self.spatial_grid[(gx, gy)] = []
             self.spatial_grid[(gx, gy)].append(i)
             
-        self.adj = [[] for _ in range(num_faces)]
-        for (gx, gy) in self.spatial_grid:
-            for dx in [-1, 0, 1]:
-                for dy in [-1, 0, 1]:
-                    if (gx+dx, gy+dy) in self.spatial_grid:
-                        for f1 in self.spatial_grid[(gx, gy)]:
-                            for f2 in self.spatial_grid[(gx+dx, gy+dy)]:
-                                if f1 != f2:
-                                    s1 = {self.faces[f1]['v1'], self.faces[f1]['v2'], self.faces[f1]['v3']}
-                                    s2 = {self.faces[f2]['v1'], self.faces[f2]['v2'], self.faces[f2]['v3']}
-                                    if len(s1.intersection(s2)) == 2:
-                                        if f2 not in self.adj[f1]:
-                                            self.adj[f1].append(f2)
-                                        
+        self._rebuild_adjacency()
+
         self.is_modified = True
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.status_bar.showMessage("细分完成！正在渲染新地图...")
         QApplication.processEvents()
-        
-        self.rebuild_visual_map()
+
+        self.build_map_images()
         QMessageBox.information(self, "细分完成", f"网格已成功细分！\n现在顶点数: {len(self.vertices)}\n面数: {len(self.faces)}")
 
 if __name__ == '__main__':
+    QCoreApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)
     app = QApplication(sys.argv)
     ex = MapEditor()
     ex.show()
