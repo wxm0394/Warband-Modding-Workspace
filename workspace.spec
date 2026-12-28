@@ -28,6 +28,8 @@ hiddenimports = [
     'core.validation.troop_tree',
     'core.scene_editor.sco_parser',
     'core.scene_editor.brf_indexer',
+    'core.scene_editor.brf_geometry',
+    'core.scene_editor.scene_3d_data',
     'core.validation.scene_validator',
     'apps.mod_launcher.workspace_window',
     'apps.map_editor.map_editor',
@@ -35,6 +37,10 @@ hiddenimports = [
     'apps.troop_equipment_editor.troop_tree_view',
     'apps.item_stats_editor.workbench',
     'apps.scene_editor.workbench',
+    'apps.scene_editor.viewport_3d',
+    'OpenGL',
+    'OpenGL.GL',
+    'OpenGL.GLU',
 ]
 
 a = Analysis(

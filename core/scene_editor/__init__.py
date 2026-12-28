@@ -21,6 +21,21 @@ from core.scene_editor.brf_indexer import (
     parse_scene_props_txt,
 )
 
+from core.scene_editor.brf_geometry import BrfGeometry, load_brf_geometries, make_unit_box_geometry
+from core.scene_editor.scene_3d_data import (
+    OrbitFlyCamera,
+    TerrainMesh3D,
+    PropInstance3D,
+    Scene3DSnapshot,
+    transform_point,
+    build_terrain_triangles,
+    build_scene_3d_snapshot,
+    ProjectedTriangle,
+    ProjectedSegment,
+    project_point_perspective,
+    build_software_render_list,
+)
+
 __all__ = [
     "SCO_MAGIC",
     "META_TYPE_NAMES",
@@ -40,4 +55,18 @@ __all__ = [
     "index_mod_brfs",
     "parse_scenes_txt",
     "parse_scene_props_txt",
+    "BrfGeometry",
+    "load_brf_geometries",
+    "make_unit_box_geometry",
+    "OrbitFlyCamera",
+    "TerrainMesh3D",
+    "PropInstance3D",
+    "Scene3DSnapshot",
+    "transform_point",
+    "build_terrain_triangles",
+    "build_scene_3d_snapshot",
+    "ProjectedTriangle",
+    "ProjectedSegment",
+    "project_point_perspective",
+    "build_software_render_list",
 ]

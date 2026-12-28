@@ -12,3 +12,5 @@ dist/
 lexile_ruby_mvp/
 __pycache__/
 .pytest_cache/
+
+!requirements.txt

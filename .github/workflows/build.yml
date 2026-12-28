@@ -54,7 +54,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install PyQt5 pyinstaller
+          pip install PyQt5 PyOpenGL pyinstaller
 
       - name: Build with PyInstaller
         run: pyinstaller workspace.spec
@@ -80,7 +80,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install PyQt5 pyinstaller
+          pip install PyQt5 PyOpenGL pyinstaller
 
       - name: Build with PyInstaller
         run: pyinstaller workspace.spec

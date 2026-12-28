@@ -953,5 +953,194 @@ items = [
         self.assertIn(("WARNING", "SCENE_AIMESH"), cats)
         self.assertIn(("WARNING", "BRF_BODY_REF"), cats)
 
+    # ---------------- Phase B: BRF 灰模/碰撞体几何提取与 3D 场景快照/相机数学 ----------------
+
+    def test_brf_geometry_mesh_and_collision_body_extraction(self):
+        """验证从 Warband BRF 提取静态灰模 (mesh) 与碰撞体 (manifold + sphere) 几何及包围盒"""
+        import struct
+        from core.scene_editor.brf_geometry import load_brf_geometries
+
+        def _pstr(s: str) -> bytes:
+            b = s.encode("ascii")
+            return struct.pack("<I", len(b)) + b
+
+        # 构造含 1 个三角形静态灰模（3 positions, 0 skin, 0 frames, 3 verts @ 4-byte pos_idx stride, 1 face）
+        # 以及 2 个碰撞体：bo_wall_manifold (manifold quad -> 2 tris) 和 bo_boulder (sphere -> 8 tris)
+        mesh_payload = (
+            struct.pack("<i", 1)
+            + _pstr("tower_gray")
+            + struct.pack("<I", 0)
+            + _pstr("stone_mat")
+            + struct.pack("<i", 3)
+            + struct.pack("<3f", 0.0, 0.0, 0.0)
+            + struct.pack("<3f", 2.0, 0.0, 0.0)
+            + struct.pack("<3f", 0.0, 0.0, 4.0)
+            + struct.pack("<i", 0)  # num_skin
+            + struct.pack("<i", 0)  # num_frames
+            + struct.pack("<i", 3)  # num_verts
+            + struct.pack("<3i", 0, 1, 2)
+            + struct.pack("<i", 1)  # num_faces
+            + struct.pack("<3i", 0, 1, 2)
+        )
+
+        body_payload = (
+            struct.pack("<i", 2)
+            + _pstr("bo_wall_manifold")
+            + _pstr("manifold")
+            + struct.pack("<i", 4)
+            + struct.pack("<3f", 0.0, 0.0, 0.0)
+            + struct.pack("<3f", 3.0, 0.0, 0.0)
+            + struct.pack("<3f", 3.0, 0.0, 5.0)
+            + struct.pack("<3f", 0.0, 0.0, 5.0)
+            + struct.pack("<i", 1)  # 1 quad face
+            + struct.pack("<3i", 0, 0, 4)
+            + struct.pack("<4i", 0, 1, 2, 3)
+            + _pstr("bo_boulder")
+            + _pstr("sphere")
+            + struct.pack("<4fi", 1.5, 0.0, 0.0, 1.5, 0)
+        )
+
+        brf_bytes = (
+            _pstr("rfver ") + struct.pack("<i", 1)
+            + _pstr("mesh") + mesh_payload
+            + _pstr("body") + body_payload
+            + _pstr("end")
+        )
+        brf_file = self.root / "geom_test.brf"
+        brf_file.write_bytes(brf_bytes)
+
+        meshes, bodies = load_brf_geometries(brf_file)
+        self.assertIn("tower_gray", meshes)
+        self.assertEqual(len(meshes["tower_gray"].vertices), 3)
+        self.assertEqual(meshes["tower_gray"].triangles, [(0, 1, 2)])
+        self.assertEqual(meshes["tower_gray"].bbox_max, (2.0, 0.0, 4.0))
+
+        self.assertIn("bo_wall_manifold", bodies)
+        self.assertEqual(len(bodies["bo_wall_manifold"].triangles), 2)
+        self.assertIn("bo_boulder", bodies)
+        self.assertEqual(len(bodies["bo_boulder"].triangles), 8)
+
+    def test_scene_3d_snapshot_transform_terrain_and_camera(self):
+        """验证 3D 变换、地形网格降采样、OrbitFlyCamera 漫游/聚焦及 Scene3DSnapshot 组装"""
+        from core.scene_editor.brf_geometry import make_unit_box_geometry
+        from core.scene_editor.brf_indexer import ScenePropRecord, SceneRecord
+        from core.scene_editor.sco_parser import ScoAiMesh, ScoFile, ScoGroundElevation, ScoMissionObject
+        from core.scene_editor.scene_3d_data import (
+            OrbitFlyCamera,
+            build_scene_3d_snapshot,
+            build_terrain_triangles,
+            transform_point,
+        )
+
+        # 1. 验证缩放 + 90度偏航 + 平移变换: (1, 0, 0) * scale(2,1,1) rot +90° -> (0, 2, 0) + (10, 5, 1) = (10, 7, 1)
+        obj = ScoMissionObject(meta_type=0, id_str="spr_tower", origin=(10.0, 5.0, 1.0), scale=(2.0, 1.0, 1.0))
+        obj.set_yaw_deg(90.0)
+        wx, wy, wz = transform_point(obj, (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(wx, 10.0, places=4)
+        self.assertAlmostEqual(wy, 7.0, places=4)
+        self.assertAlmostEqual(wz, 1.0, places=4)
+
+        # 2. 验证地形三角化与大网格自动降采样上限 (max_grid=8 -> 7*7*2 = 98 tris)
+        elev = ScoGroundElevation(size_x=20, size_y=20, heights=[1.5] * 400)
+        terr = build_terrain_triangles(elev, bounds=(0.0, 0.0, 100.0, 100.0), max_grid=8)
+        self.assertEqual(len(terr.vertices), 64)
+        self.assertEqual(len(terr.triangles), 98)
+
+        # 3. 验证 OrbitFlyCamera 聚焦与 WASD 移动
+        cam = OrbitFlyCamera()
+        cam.focus_on(10.0, 20.0, 5.0, distance=10.0)
+        tx, ty, tz = cam.view_target(10.0)
+        self.assertAlmostEqual(tx, 10.0, places=3)
+        self.assertAlmostEqual(ty, 20.0, places=3)
+        self.assertAlmostEqual(tz, 5.0, places=3)
+        cam.rotate(45.0, -100.0)  # pitch 应被钳制在 -89°
+        self.assertEqual(cam.pitch_deg, -89.0)
+
+        # 4. 验证 Scene3DSnapshot 命中真实 BRF 灰模、碰撞体与回退盒体
+        sco = ScoFile(
+            objects=[
+                obj,
+                ScoMissionObject(meta_type=0, id_str="spr_unknown_box", origin=(20.0, 20.0, 0.0)),
+                ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(12.0, 12.0, 1.5)),
+            ],
+            ai_mesh=ScoAiMesh(vertices=[(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0)], faces=[[0, 1, 2, 3]]),
+            elevation=elev,
+        )
+        props = {"spr_tower": ScenePropRecord(id="spr_tower", mesh_name="tower_mesh", collision_body="bo_tower")}
+        snap = build_scene_3d_snapshot(
+            sco,
+            scene_record=SceneRecord(id="scn_test", display_name="Test", min_x=0, min_y=0, max_x=100, max_y=100),
+            scene_props=props,
+            brf_meshes={"tower_mesh": make_unit_box_geometry("tower_mesh")},
+            brf_bodies={"bo_tower": make_unit_box_geometry("bo_tower", kind="body")},
+            flagged_indices={2: "WARNING"},
+        )
+        self.assertEqual(len(snap.props), 2)
+        self.assertTrue(snap.props[0].is_real_brf_mesh)
+        self.assertIsNotNone(snap.props[0].collision_geom)
+        self.assertFalse(snap.props[1].is_real_brf_mesh)
+        self.assertEqual(len(snap.aimesh_triangles), 2)
+        self.assertEqual(len(snap.entry_points), 1)
+        self.assertEqual(snap.entry_points[0][2], "WARNING")
+
+    def test_software_3d_projection_and_render_list(self):
+        """验证零依赖纯 Python 3D 透视投影、近平面裁剪、画家算法深度排序与图层开关"""
+        from core.scene_editor.brf_geometry import make_unit_box_geometry
+        from core.scene_editor.brf_indexer import ScenePropRecord, SceneRecord
+        from core.scene_editor.sco_parser import ScoAiMesh, ScoFile, ScoGroundElevation, ScoMissionObject
+        from core.scene_editor.scene_3d_data import (
+            OrbitFlyCamera,
+            build_scene_3d_snapshot,
+            build_software_render_list,
+            project_point_perspective,
+        )
+
+        # 相机位于 (0, -20, 0)，平视 +Y 方向 (yaw=90, pitch=0)
+        cam = OrbitFlyCamera(x=0.0, y=-20.0, z=0.0, yaw_deg=90.0, pitch_deg=0.0)
+        # 正前方点应投影到屏幕中心 (400, 300)
+        p_center = project_point_perspective(cam, (0.0, 0.0, 0.0), 800, 600)
+        self.assertIsNotNone(p_center)
+        self.assertAlmostEqual(p_center[0], 400.0, places=3)
+        self.assertAlmostEqual(p_center[1], 300.0, places=3)
+        self.assertAlmostEqual(p_center[2], 20.0, places=3)
+
+        # 相机背后点应被近平面裁剪返回 None
+        self.assertIsNone(project_point_perspective(cam, (0.0, -25.0, 0.0), 800, 600))
+
+        # 构造含近/远两个物件、AI-Mesh、地形与 EP 的场景快照
+        near_obj = ScoMissionObject(meta_type=0, id_str="spr_near", origin=(0.0, -5.0, 0.0))
+        far_obj = ScoMissionObject(meta_type=0, id_str="spr_far", origin=(0.0, 20.0, 0.0))
+        ep_obj = ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(2.0, 0.0, 0.0))
+        sco = ScoFile(
+            objects=[near_obj, far_obj, ep_obj],
+            ai_mesh=ScoAiMesh(vertices=[(-5, -5, 0), (5, -5, 0), (5, 5, 0), (-5, 5, 0)], faces=[[0, 1, 2, 3]]),
+            elevation=ScoGroundElevation(size_x=2, size_y=2, heights=[0.0, 0.0, 0.0, 0.0]),
+        )
+        props = {
+            "spr_near": ScenePropRecord(id="spr_near", mesh_name="box_m", collision_body="bo_box"),
+            "spr_far": ScenePropRecord(id="spr_far", mesh_name="box_m", collision_body="0"),
+        }
+        snap = build_scene_3d_snapshot(
+            sco,
+            scene_record=SceneRecord(id="scn_sw", display_name="SW", min_x=-10, min_y=-10, max_x=30, max_y=30),
+            scene_props=props,
+            brf_meshes={"box_m": make_unit_box_geometry("box_m")},
+            brf_bodies={"bo_box": make_unit_box_geometry("bo_box", kind="body")},
+        )
+
+        tris, segs = build_software_render_list(snap, cam, 800, 600, selected_index=0)
+        self.assertGreater(len(tris), 20)
+        self.assertGreater(len(segs), 10)
+        # 验证画家算法按 depth 降序排列（远面先画，近面后画）
+        depths = [t.depth for t in tris]
+        self.assertEqual(depths, sorted(depths, reverse=True))
+
+        # 关闭所有面图层时应返回 0 个三角形
+        tris_off, _ = build_software_render_list(
+            snap, cam, 800, 600,
+            show_terrain=False, show_gray_models=False, show_aimesh=False,
+        )
+        self.assertEqual(len(tris_off), 0)
+
 if __name__ == "__main__":
     unittest.main()
