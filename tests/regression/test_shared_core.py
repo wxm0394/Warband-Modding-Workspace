@@ -753,5 +753,205 @@ items = [
         self.assertTrue(any(i.severity == "WARNING" and "shoot_speed" in i.message for i in issues))
         self.assertTrue(any(i.severity == "WARNING" and "伤害均为 0" in i.message for i in issues))
 
+    # ---------------- Phase A: .sco 二进制读写、BRF 只读索引与场景建模体检 ----------------
+
+    def test_sco_binary_roundtrip_elevation_aimesh_and_atomic_save(self):
+        """验证 .sco v4 二进制编解码、AI-Mesh 顶点/面解析、地面高度双线性插值、贴地/吸附与并发保护"""
+        import struct
+        from core.scene_editor.sco_parser import (
+            ScoFile,
+            ScoMissionObject,
+            ScoAiMesh,
+            basis_from_yaw,
+            load_sco_file,
+            parse_sco_bytes,
+            save_sco_file,
+            serialize_sco_bytes,
+        )
+
+        # 构造含 4 顶点 1 四边形面的 AI-Mesh 二进制载荷
+        verts = [(0.0, 0.0, 1.0), (10.0, 0.0, 1.0), (10.0, 10.0, 2.0), (0.0, 10.0, 2.0)]
+        ai_chunks = [struct.pack("<i", len(verts))]
+        for v in verts:
+            ai_chunks.append(struct.pack("<3f", *v))
+        ai_chunks.append(struct.pack("<i", 0))  # 0 edges
+        ai_chunks.append(struct.pack("<i", 1))  # 1 quad face
+        ai_chunks.append(struct.pack("<5i", 4, 0, 1, 2, 3))
+        ai_raw = b"".join(ai_chunks)
+
+        # 构造 2x2 ground_elevation 高度图 (z: (0,0)=0, (1,0)=2, (0,1)=4, (1,1)=6) -> 中心(5,5) 高度应为 3.0
+        layer_name = b"ground_elevation"
+        gp_raw = (
+            struct.pack("<4i", -123456, 2, 2, 1)
+            + struct.pack("<2i", -1, len(layer_name))
+            + layer_name
+            + struct.pack("<4f", 0.0, 2.0, 4.0, 6.0)
+        )
+
+        prop = ScoMissionObject(
+            meta_type=0,
+            sub_kind_no=12,
+            origin=(5.0, 5.0, 12.0),
+            id_str="spr_castle_tower",
+            variation_id=1,
+            variation_id_2=3,
+            scale=(1.2, 1.2, 1.5),
+        )
+        prop.set_yaw_deg(90.0)
+        ep = ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(25.0, 25.0, -4.0), id_str="")
+
+        sco = ScoFile(
+            version=4,
+            has_magic=True,
+            objects=[prop, ep],
+            ai_mesh=ScoAiMesh(raw_bytes=ai_raw),
+            raw_ground_paint_bytes=gp_raw,
+        )
+
+        raw = serialize_sco_bytes(sco)
+        parsed = parse_sco_bytes(raw)
+        self.assertEqual(parsed.version, 4)
+        self.assertEqual(len(parsed.objects), 2)
+        self.assertEqual(parsed.objects[0].id_str, "spr_castle_tower")
+        self.assertAlmostEqual(parsed.objects[0].yaw_deg, 90.0, places=3)
+        self.assertAlmostEqual(parsed.objects[0].scale[2], 1.5, places=4)
+        self.assertEqual(parsed.objects[0].variation_id_2, 3)
+
+        # 验证 AI-Mesh 与地面高度双线性插值
+        self.assertEqual(len(parsed.ai_mesh.vertices), 4)
+        self.assertEqual(parsed.ai_mesh.faces, [[0, 1, 2, 3]])
+        self.assertEqual(parsed.ai_mesh.raw_bytes, ai_raw)
+        self.assertEqual(parsed.raw_ground_paint_bytes, gp_raw)
+
+        gz = parsed.get_ground_z(5.0, 5.0, bounds=(0.0, 0.0, 10.0, 10.0))
+        self.assertAlmostEqual(gz, 3.0, places=4)
+
+        # 验证一键贴地与吸附 AI-Mesh
+        self.assertTrue(parsed.snap_object_to_ground(parsed.objects[0], bounds=(0.0, 0.0, 10.0, 10.0)))
+        self.assertAlmostEqual(parsed.objects[0].z, 3.0, places=4)
+        self.assertTrue(parsed.snap_object_to_ai_mesh(parsed.objects[1]))
+        self.assertAlmostEqual(parsed.objects[1].x, 10.0, places=4)
+        self.assertAlmostEqual(parsed.objects[1].y, 10.0, places=4)
+        self.assertAlmostEqual(parsed.objects[1].z, 2.0, places=4)
+
+        # 验证原子保存、自动备份与 mtime 并发冲突保护
+        sco_path = self.root / "scn_test.sco"
+        save_sco_file(sco_path, parsed, backup_dir=self.backup_dir)
+        reloaded = load_sco_file(sco_path)
+        self.assertEqual(len(reloaded.objects), 2)
+        orig_mtime = sco_path.stat().st_mtime
+
+        # 第二次正常保存生成备份
+        bak = save_sco_file(sco_path, reloaded, backup_dir=self.backup_dir, original_mtime=orig_mtime)
+        self.assertIsNotNone(bak)
+        self.assertTrue(bak.exists())
+
+        # 外部修改导致 mtime 变化时应抛出 ConcurrencyConflictError
+        time.sleep(0.01)
+        sco_path.write_bytes(serialize_sco_bytes(reloaded))
+        with self.assertRaises(ConcurrencyConflictError):
+            save_sco_file(sco_path, reloaded, backup_dir=self.backup_dir, original_mtime=orig_mtime)
+
+    def test_brf_indexer_and_scene_validator_comprehensive(self):
+        """验证只读 BRF 索引（缺失/损坏头/mesh/body/texture）、scenes.txt/scene_props.txt 解析与全量场景体检"""
+        import struct
+        from core.scene_editor.brf_indexer import index_mod_brfs, parse_scene_props_txt, parse_scenes_txt
+        from core.scene_editor.sco_parser import ScoAiMesh, ScoFile, ScoGroundElevation, ScoMissionObject
+        from core.validation.scene_validator import SceneValidator
+
+        def _pstr(s: str) -> bytes:
+            b = s.encode("ascii")
+            return struct.pack("<I", len(b)) + b
+
+        mod_dir = self.root / "SceneMod"
+        (mod_dir / "Resource").mkdir(parents=True)
+        (mod_dir / "Textures").mkdir(parents=True)
+        (mod_dir / "Textures" / "castle_wall.dds").write_bytes(b"DDS ")
+
+        (mod_dir / "module.ini").write_text(
+            "load_mod_resource = valid_pack\n"
+            "load_mod_resource = broken_pack\n"
+            "load_mod_resource = missing_pack\n",
+            encoding="utf-8",
+        )
+
+        # 构造合法 Warband BRF（含 rfver 头、texture、mesh、body、end）
+        valid_brf = (
+            _pstr("rfver ") + struct.pack("<i", 1)
+            + _pstr("texture") + struct.pack("<i", 2) + _pstr("castle_wall.dds") + struct.pack("<i", 0) + _pstr("missing_tex.dds") + struct.pack("<i", 0)
+            + _pstr("mesh") + struct.pack("<i", 1) + _pstr("castle_wall_a") + struct.pack("<4i", 0, 0, 0, 0)
+            + _pstr("body") + struct.pack("<i", 1) + _pstr("bo_castle_wall_a") + struct.pack("<2i", 0, 0)
+            + _pstr("end")
+        )
+        (mod_dir / "Resource" / "Valid_Pack.brf").write_bytes(valid_brf)  # 顺便测试 Linux 大小写不敏感匹配
+        (mod_dir / "Resource" / "broken_pack.brf").write_bytes(b"NOT_A_VALID_BRF_HEADER_123456")
+
+        brf_idx = index_mod_brfs(mod_dir)
+        self.assertEqual(brf_idx.loaded_brf_files, ["Valid_Pack.brf"])
+        self.assertEqual(brf_idx.missing_brf_files, ["missing_pack.brf"])
+        self.assertIn("broken_pack.brf", brf_idx.invalid_brf_files)
+        self.assertIn("castle_wall_a", brf_idx.meshes)
+        self.assertIn("bo_castle_wall_a", brf_idx.bodies)
+
+        # 构造 scenes.txt 与 scene_props.txt
+        scenes_txt = mod_dir / "scenes.txt"
+        scenes_txt.write_text(
+            "scenesfile version 1\n"
+            "1\n"
+            "scn_castle_1 Castle_1 256 none none 0.000000 0.000000 100.000000 100.000000 -100.000000 0x00000000\n"
+            "  0\n"
+            "  0\n"
+            " outer_terrain_plain\n",
+            encoding="utf-8",
+        )
+        props_txt = mod_dir / "scene_props.txt"
+        props_txt.write_text(
+            "scene_propsfile version 1\n"
+            "2\n"
+            "spr_castle_wall 0 0 castle_wall_a bo_castle_wall_a 0\n"
+            "spr_no_collision 0 0 castle_wall_a bo_missing_body 0\n",
+            encoding="utf-8",
+        )
+
+        scenes = parse_scenes_txt(scenes_txt)
+        props = parse_scene_props_txt(props_txt)
+        self.assertEqual(len(scenes), 1)
+        self.assertEqual(scenes[0].bounds, (0.0, 0.0, 100.0, 100.0))
+        self.assertIn("spr_castle_wall", props)
+
+        res_issues = SceneValidator.validate_mod_resources(brf_idx, props)
+        self.assertTrue(any(i.severity == "ERROR" and "missing_pack.brf" in i.message for i in res_issues))
+        self.assertTrue(any(i.severity == "ERROR" and "rfver" in i.message for i in res_issues))
+
+        # 构造包含全部 6 类布置问题的 ScoFile
+        sco = ScoFile(
+            objects=[
+                # 1. 悬空未定义 prop + 异常缩小 (0.02x) + 深度埋地
+                ScoMissionObject(meta_type=0, id_str="spr_undefined_prop", origin=(20.0, 20.0, -8.0), scale=(0.02, 0.02, 0.02)),
+                # 2. 缺失碰撞体引用 + 越界坐标
+                ScoMissionObject(meta_type=0, id_str="spr_no_collision", origin=(250.0, 250.0, 0.0), scale=(1.0, 1.0, 1.0)),
+                # 3. 重复重叠 EP 0 + 浮空 + 脱离 AI-Mesh
+                ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(50.0, 50.0, 8.0)),
+                ScoMissionObject(meta_type=1, sub_kind_no=0, origin=(50.1, 50.1, 0.0)),
+            ],
+            ai_mesh=ScoAiMesh(vertices=[(10.0, 10.0, 0.0), (15.0, 10.0, 0.0), (15.0, 15.0, 0.0)], faces=[[0, 1, 2]]),
+            elevation=ScoGroundElevation(size_x=2, size_y=2, heights=[0.0, 0.0, 0.0, 0.0]),
+        )
+        scn_issues = SceneValidator.validate_scene(
+            sco,
+            scene_id="scn_castle_1",
+            scene_record=scenes[0],
+            scene_props=props,
+            brf_index=brf_idx,
+        )
+        cats = {(i.severity, i.category) for i in scn_issues}
+        self.assertIn(("ERROR", "SCENE_PROP_REF"), cats)
+        self.assertIn(("ERROR", "SCENE_EP"), cats)
+        self.assertIn(("WARNING", "SCENE_SCALE"), cats)
+        self.assertIn(("WARNING", "SCENE_BOUNDS"), cats)
+        self.assertIn(("WARNING", "SCENE_ELEVATION"), cats)
+        self.assertIn(("WARNING", "SCENE_AIMESH"), cats)
+        self.assertIn(("WARNING", "BRF_BODY_REF"), cats)
+
 if __name__ == "__main__":
     unittest.main()

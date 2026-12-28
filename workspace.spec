@@ -26,11 +26,15 @@ hiddenimports = [
     'core.module_source_parser.writer',
     'core.validation.cross_validator',
     'core.validation.troop_tree',
+    'core.scene_editor.sco_parser',
+    'core.scene_editor.brf_indexer',
+    'core.validation.scene_validator',
     'apps.mod_launcher.workspace_window',
     'apps.map_editor.map_editor',
     'apps.troop_equipment_editor.workbench',
     'apps.troop_equipment_editor.troop_tree_view',
     'apps.item_stats_editor.workbench',
+    'apps.scene_editor.workbench',
 ]
 
 a = Analysis(

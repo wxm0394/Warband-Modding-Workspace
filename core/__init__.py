@@ -6,6 +6,8 @@ from core.localization.manager import LocalizationManager
 from core.validation.cross_validator import CrossReferenceValidator, ValidationReport, ValidationIssue
 from core.validation.troop_tree import TroopTreeBuilder, TroopTreeNode, FactionTreeLayout
 from core.build_runner.runner import BuildRunner
+from core.scene_editor import ScoFile, ScoMissionObject, BrfIndex, load_sco_file, save_sco_file, index_mod_brfs
+from core.validation.scene_validator import SceneValidator
 
 __all__ = [
     "ProjectContext",
@@ -30,4 +32,11 @@ __all__ = [
     "FactionTreeLayout",
     "validate_item_stats",
     "BuildRunner",
+    "ScoFile",
+    "ScoMissionObject",
+    "BrfIndex",
+    "SceneValidator",
+    "load_sco_file",
+    "save_sco_file",
+    "index_mod_brfs",
 ]

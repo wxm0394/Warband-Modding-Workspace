@@ -11,6 +11,7 @@ from core.localization.manager import LocalizationManager
 from core.build_runner.runner import BuildRunner
 from apps.troop_equipment_editor.workbench import TroopEquipmentWorkbench
 from apps.item_stats_editor.workbench import ItemStatsWorkbench
+from apps.scene_editor.workbench import SceneEditorWorkbench
 from apps.map_editor.map_editor import MapEditor
 
 class BuildWorker(QThread):
@@ -105,6 +106,10 @@ class WorkspaceWindow(QMainWindow):
         self.item_workbench = ItemStatsWorkbench(self.ctx, self.loc)
         self.tabs.addTab(self.item_workbench, "🛡️ 物品数值编辑")
 
+        # Tab 4: 场景与建模编辑器
+        self.scene_workbench = SceneEditorWorkbench(self.ctx, self.loc)
+        self.tabs.addTab(self.scene_workbench, "🏰 场景与建模")
+
         # Tab 3: 本地化中心
         self.tab_localization = self.create_localization_tab()
         self.tabs.addTab(self.tab_localization, "🌐 文本本地化")
@@ -178,6 +183,10 @@ class WorkspaceWindow(QMainWindow):
         # 3.5 载入物品数值编辑器数据
         self.item_workbench.loc = self.loc
         self.item_workbench.load_from_context(self.ctx)
+
+        # 3.6 载入场景编辑器与 BRF 索引
+        self.scene_workbench.loc = self.loc
+        self.scene_workbench.load_from_context(self.ctx)
 
         # 4. 切换 Mod 前先清空旧画布并注入最新 ctx/loc，再按需部署 map.txt 与 parties.txt
         self.map_editor_widget.clear_project()
