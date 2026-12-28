@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -48,6 +49,9 @@ from core.scene_editor.brf_indexer import (
     parse_scenes_txt,
 )
 from core.validation.scene_validator import SceneValidator
+from core.scene_editor.brf_geometry import BrfGeometry, load_brf_geometries
+from core.scene_editor.scene_3d_data import build_scene_3d_snapshot
+from apps.scene_editor.viewport_3d import create_scene_3d_viewport
 from core.backup_diff.transaction import ConcurrencyConflictError
 
 SCENE_PX_PER_METER = 5.0
@@ -167,6 +171,8 @@ class SceneEditorWorkbench(QWidget):
         self.scene_records: Dict[str, SceneRecord] = {}
         self.scene_props: Dict[str, ScenePropRecord] = {}
         self.brf_index: BrfIndex = BrfIndex()
+        self.brf_meshes: Dict[str, BrfGeometry] = {}
+        self.brf_bodies: Dict[str, BrfGeometry] = {}
         self.sco_files: Dict[str, Path] = {}
 
         self.current_scene_id: Optional[str] = None
@@ -259,11 +265,16 @@ class SceneEditorWorkbench(QWidget):
 
         splitter.addWidget(left)
 
-        # 中央画布
+        # 中央视图标签页：2D 俯视编辑 + 可降级 3D OpenGL 视口
+        self.view_tabs = QTabWidget()
         self.gfx_scene = QGraphicsScene(self)
         self.gfx_scene.selectionChanged.connect(self.on_canvas_selection_changed)
         self.canvas = SceneCanvasView(self.gfx_scene, self)
-        splitter.addWidget(self.canvas)
+        self.view_tabs.addTab(self.canvas, "🗺️ 2D 俯视编辑")
+
+        self.viewport_3d = create_scene_3d_viewport(self)
+        self.view_tabs.addTab(self.viewport_3d, "🧊 3D 视口预览 (灰模/碰撞体/AI-Mesh)")
+        splitter.addWidget(self.view_tabs)
 
         # 右侧检查器
         right = QWidget()
@@ -329,6 +340,10 @@ class SceneEditorWorkbench(QWidget):
         btn_snap_ai.clicked.connect(self.snap_selected_to_aimesh)
         ops_lay.addWidget(btn_snap_ai)
 
+        btn_focus_3d = QPushButton("🎥 3D 视口聚焦选中")
+        btn_focus_3d.clicked.connect(self.focus_selected_in_3d)
+        ops_lay.addWidget(btn_focus_3d)
+
         btn_delete = QPushButton("🗑️ 删除当前选中物件")
         btn_delete.setStyleSheet("color: #b91c1c;")
         btn_delete.clicked.connect(self.delete_selected_object)
@@ -385,6 +400,15 @@ class SceneEditorWorkbench(QWidget):
             self.scene_props = parse_scene_props_txt(props_txt)
 
         self.brf_index = index_mod_brfs(ctx.module_path)
+        self.brf_meshes.clear()
+        self.brf_bodies.clear()
+        res_dir = ctx.module_path / "Resource"
+        for brf_name in self.brf_index.loaded_brf_files:
+            bp = res_dir / brf_name
+            if bp.exists():
+                m_map, b_map = load_brf_geometries(bp)
+                self.brf_meshes.update(m_map)
+                self.brf_bodies.update(b_map)
         self.lbl_brf_summary.setText(
             f"已加载 BRF: {len(self.brf_index.loaded_brf_files)} | "
             f"缺失: {len(self.brf_index.missing_brf_files)} | "
@@ -521,6 +545,7 @@ class SceneEditorWorkbench(QWidget):
             gitem.setZValue(10 if obj.meta_type == 1 else 5)
             self.gfx_scene.addItem(gitem)
             self.canvas_items[idx] = gitem
+        self._sync_3d_viewport()
 
     def fit_canvas_view(self):
         rect = self.gfx_scene.itemsBoundingRect()
@@ -575,6 +600,7 @@ class SceneEditorWorkbench(QWidget):
                 self.gfx_scene.blockSignals(False)
             if center_canvas:
                 self.canvas.centerOn(gi)
+        self.viewport_3d.set_selected_index(idx)
 
     def on_canvas_item_moved(self, idx: int, wx: float, wy: float):
         if not self.current_sco or not (0 <= idx < len(self.current_sco.objects)):
@@ -730,3 +756,27 @@ class SceneEditorWorkbench(QWidget):
         self._update_status_label()
         bak_msg = f"\n已自动备份原始文件: {bak.name}" if bak else ""
         QMessageBox.information(self, "保存成功", f"已原子写回 {self.current_sco_path.name}。{bak_msg}")
+
+    def _sync_3d_viewport(self):
+        if not self.current_sco:
+            self.viewport_3d.set_snapshot(None)
+            return
+        rec = self.scene_records.get(self.current_scene_id or "")
+        snap = build_scene_3d_snapshot(
+            self.current_sco,
+            scene_record=rec,
+            scene_props=self.scene_props or None,
+            brf_meshes=self.brf_meshes,
+            brf_bodies=self.brf_bodies,
+            flagged_indices=self.flagged_indices,
+        )
+        self.viewport_3d.set_snapshot(snap)
+        self.viewport_3d.set_selected_index(self.current_obj_index)
+
+    def focus_selected_in_3d(self):
+        if self.current_sco is None or self.current_obj_index is None:
+            return
+        obj = self.current_sco.objects[self.current_obj_index]
+        self.view_tabs.setCurrentWidget(self.viewport_3d)
+        self.viewport_3d.set_selected_index(self.current_obj_index)
+        self.viewport_3d.focus_on_object(obj)
