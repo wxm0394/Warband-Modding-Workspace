@@ -1,17 +1,6 @@
 import dataclasses
 from typing import List, Optional, Tuple
-
-
-@dataclasses.dataclass
-class ItemRef:
-    """物品统一模型"""
-    id: str  # e.g., "itm_french_musket"
-    display_name: str
-    numeric_id: Optional[int] = None
-    item_type: Optional[str] = None
-    mesh_name: Optional[str] = None
-    price: int = 0
-    weight: float = 0.0
+from core.module_source_parser.item_codec import ItemStats
 
 
 @dataclasses.dataclass
@@ -21,6 +10,26 @@ class AstCoordinates:
     col_offset: int
     end_lineno: int
     end_col_offset: int
+
+
+@dataclasses.dataclass
+class ItemRef:
+    """物品统一模型（同时覆盖 module_items.py 源码与 item_kinds1.txt 编译数据）"""
+    id: str  # e.g., "itm_french_musket"
+    display_name: str
+    numeric_id: Optional[int] = None
+    item_type: Optional[str] = None
+    mesh_name: Optional[str] = None
+    price: int = 0
+    weight: float = 0.0
+    flags: Optional[str] = None
+    capabilities: Optional[str] = None
+    modifiers: Optional[str] = None
+    stats: ItemStats = dataclasses.field(default_factory=ItemStats)
+    flags_ast_coords: Optional[AstCoordinates] = None
+    price_ast_coords: Optional[AstCoordinates] = None
+    stats_ast_coords: Optional[AstCoordinates] = None
+    source_kind: str = "module_source"  # "module_source" or "compiled_txt"
 
 
 @dataclasses.dataclass

@@ -1,5 +1,6 @@
 from core.context import ProjectContext, ProjectConfig, DetectionReport
 from core.data_models.models import ItemRef, Troop, TroopUpgradeDecl, Party, Faction, AstCoordinates
+from core.module_source_parser.item_codec import ItemStats, validate_item_stats
 from core.backup_diff.transaction import Transaction, ConcurrencyConflictError, ValidationError
 from core.localization.manager import LocalizationManager
 from core.validation.cross_validator import CrossReferenceValidator, ValidationReport, ValidationIssue
@@ -11,6 +12,7 @@ __all__ = [
     "ProjectConfig",
     "DetectionReport",
     "ItemRef",
+    "ItemStats",
     "Troop",
     "TroopUpgradeDecl",
     "Party",
@@ -26,5 +28,6 @@ __all__ = [
     "TroopTreeBuilder",
     "TroopTreeNode",
     "FactionTreeLayout",
+    "validate_item_stats",
     "BuildRunner",
 ]

@@ -22,6 +22,7 @@ hiddenimports = [
     'core.compiled_txt_parser.scripts_patcher',
     'core.localization.manager',
     'core.module_source_parser.parser',
+    'core.module_source_parser.item_codec',
     'core.module_source_parser.writer',
     'core.validation.cross_validator',
     'core.validation.troop_tree',
@@ -29,6 +30,7 @@ hiddenimports = [
     'apps.map_editor.map_editor',
     'apps.troop_equipment_editor.workbench',
     'apps.troop_equipment_editor.troop_tree_view',
+    'apps.item_stats_editor.workbench',
 ]
 
 a = Analysis(
