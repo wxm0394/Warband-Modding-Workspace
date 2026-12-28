@@ -7,11 +7,13 @@ from typing import Optional, List, Dict
 
 from core.context import ProjectContext
 from core.data_models.models import Troop, ItemRef
-from core.module_source_parser.parser import parse_items, parse_troops
+from core.module_source_parser.parser import parse_items, parse_troops, parse_troop_upgrades
 from core.module_source_parser.writer import save_troops_transaction
 from core.compiled_txt_parser.txt_parser import CompiledTxtParser
 from core.validation.cross_validator import CrossReferenceValidator
+from core.validation.troop_tree import TroopTreeBuilder
 from core.localization.manager import LocalizationManager
+from apps.troop_equipment_editor.troop_tree_view import TroopTreeView
 
 class TroopEquipmentWorkbench(QWidget):
     """兵种与装备独立工作台组件"""
@@ -20,6 +22,7 @@ class TroopEquipmentWorkbench(QWidget):
         self.ctx = ctx
         self.loc = loc or LocalizationManager()
         self.troops: List[Troop] = []
+        self.upgrade_decls = []
         self.items: List[ItemRef] = []
         self.selected_troop: Optional[Troop] = None
         self.modified_troops: Dict[str, Troop] = {} # {trp_id: Troop}
@@ -88,7 +91,21 @@ class TroopEquipmentWorkbench(QWidget):
         mid_layout.addRow("单数名称:", self.txt_troop_name)
         mid_layout.addRow("复数名称:", self.txt_troop_plural)
         mid_layout.addRow("特性标记:", self.txt_troop_flags)
-        
+
+        # 升级路线编辑 (upgrade / upgrade2)
+        up_box = QGroupBox("兵种升级路线 (upgrade / upgrade2)")
+        up_layout = QFormLayout(up_box)
+        self.txt_upgrade_1 = QLineEdit()
+        self.txt_upgrade_1.setPlaceholderText("分支 1 目标 ID (如 trp_french_veteran)")
+        self.txt_upgrade_2 = QLineEdit()
+        self.txt_upgrade_2.setPlaceholderText("分支 2 目标 ID (可选)")
+        btn_apply_upgrade = QPushButton("🌳 应用升级路线")
+        btn_apply_upgrade.clicked.connect(self.apply_upgrade_edits)
+        up_layout.addRow("升级分支 1:", self.txt_upgrade_1)
+        up_layout.addRow("升级分支 2:", self.txt_upgrade_2)
+        up_layout.addRow(btn_apply_upgrade)
+        mid_layout.addRow(up_box)
+
         # 批量替换小工具
         replace_box = QGroupBox("批量替换装备")
         rep_layout = QVBoxLayout(replace_box)
@@ -125,9 +142,12 @@ class TroopEquipmentWorkbench(QWidget):
         splitter.setStretchFactor(1, 3)
         splitter.setStretchFactor(2, 4)
 
-        main_layout.addWidget(splitter, stretch=6)
-
-        # 3. 底部栏：物品库检索与添加
+        # 使用内部子标签页切换「兵种与装备编辑」与「兵种树可视化」
+        self.sub_tabs = QTabWidget()
+        edit_tab = QWidget()
+        edit_layout = QVBoxLayout(edit_tab)
+        edit_layout.setContentsMargins(0, 0, 0, 0)
+        edit_layout.addWidget(splitter, stretch=6)
         bot_box = QGroupBox("物品数据库 (双击或点击添加按钮穿上装备)")
         bot_layout = QVBoxLayout(bot_box)
         bot_top = QHBoxLayout()
@@ -149,7 +169,14 @@ class TroopEquipmentWorkbench(QWidget):
         self.item_table.doubleClicked.connect(self.add_selected_item_to_troop)
         bot_layout.addWidget(self.item_table)
 
-        main_layout.addWidget(bot_box, stretch=4)
+        edit_layout.addWidget(bot_box, stretch=4)
+        self.sub_tabs.addTab(edit_tab, "📋 装备与属性编辑")
+
+        self.tree_view = TroopTreeView(self.loc, self)
+        self.tree_view.troop_selected.connect(self.select_troop_by_id)
+        self.sub_tabs.addTab(self.tree_view, "🌳 兵种树可视化")
+
+        main_layout.addWidget(self.sub_tabs)
 
     def load_from_context(self, ctx: Optional[ProjectContext]):
         self.ctx = ctx
@@ -173,7 +200,9 @@ class TroopEquipmentWorkbench(QWidget):
                 self.items = parse_items(i_file.read_text(encoding="utf-8", errors="replace"))
             if t_file and t_file.exists():
                 self.file_mtime = t_file.stat().st_mtime
-                self.troops = parse_troops(t_file.read_text(encoding="utf-8", errors="replace"))
+                src_text = t_file.read_text(encoding="utf-8", errors="replace")
+                self.troops = parse_troops(src_text)
+                self.upgrade_decls = parse_troop_upgrades(src_text)
         else:
             self.status_lbl.setText(f"模式: 编译后 TXT 兼容模式 ({ctx.config.project_name})")
             i_file = ctx.get_compiled_file("item_kinds1.txt")
@@ -188,6 +217,7 @@ class TroopEquipmentWorkbench(QWidget):
 
         self.populate_troops()
         self.populate_items()
+        self.tree_view.set_data(self.troops, self.loc, self.upgrade_decls)
 
     def populate_troops(self):
         self.troop_list.clear()
@@ -234,6 +264,8 @@ class TroopEquipmentWorkbench(QWidget):
         self.txt_troop_name.setText(troop.name_singular)
         self.txt_troop_plural.setText(troop.name_plural)
         self.txt_troop_flags.setText(str(troop.flags or "Default"))
+        self.txt_upgrade_1.setText(troop.upgrade_troop_1 or "")
+        self.txt_upgrade_2.setText(troop.upgrade_troop_2 or "")
 
         self.refresh_equipment_list()
 
@@ -299,6 +331,29 @@ class TroopEquipmentWorkbench(QWidget):
         else:
             QMessageBox.information(self, "未找到", f"该兵种未装备 {old_item}。")
 
+    def select_troop_by_id(self, troop_id: str):
+        for i in range(self.troop_list.count()):
+            item = self.troop_list.item(i)
+            if item.data(Qt.UserRole) == troop_id:
+                self.troop_list.setCurrentItem(item)
+                break
+
+    def apply_upgrade_edits(self):
+        if not self.selected_troop:
+            QMessageBox.warning(self, "提示", "请先在左侧选择一个兵种！")
+            return
+        u1 = self.txt_upgrade_1.text().strip()
+        u2 = self.txt_upgrade_2.text().strip()
+        if u1 and not u1.startswith("trp_"):
+            u1 = f"trp_{u1}"
+        if u2 and not u2.startswith("trp_"):
+            u2 = f"trp_{u2}"
+        self.selected_troop.upgrade_troop_1 = u1 or None
+        self.selected_troop.upgrade_troop_2 = u2 or None
+        self.modified_troops[self.selected_troop.id] = self.selected_troop
+        self.tree_view.set_data(self.troops, self.loc, self.upgrade_decls)
+        QMessageBox.information(self, "已暂存", f"已更新 {self.selected_troop.id} 的升级路线，点击「安全保存」即可写入源码。")
+
     def run_validation(self):
         if not self.ctx:
             return
@@ -307,6 +362,7 @@ class TroopEquipmentWorkbench(QWidget):
         issues = []
         for t in self.troops:
             issues.extend(validator.validate_troop(t.id, t.equipment))
+        issues.extend(TroopTreeBuilder.validate(self.troops, self.upgrade_decls))
 
         if not issues:
             QMessageBox.information(self, "校验通过", "所有兵种装备均合法，无引用或逻辑异常！")
@@ -387,8 +443,11 @@ class TroopEquipmentWorkbench(QWidget):
             tx.commit()
             self.file_mtime = t_file.stat().st_mtime
             self.modified_troops.clear()
-            # 重新解析源码以刷新所有兵种的 AST 坐标，防止连续二次保存错位
-            self.troops = parse_troops(t_file.read_text(encoding="utf-8", errors="replace"))
+            # 重新解析源码以刷新所有兵种的 AST 坐标与升级树，防止连续二次保存错位
+            refreshed_src = t_file.read_text(encoding="utf-8", errors="replace")
+            self.troops = parse_troops(refreshed_src)
+            self.upgrade_decls = parse_troop_upgrades(refreshed_src)
+            self.tree_view.set_data(self.troops, self.loc, self.upgrade_decls)
             if selected_id:
                 self.selected_troop = next((t for t in self.troops if t.id == selected_id), None)
                 self.refresh_equipment_list()

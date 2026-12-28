@@ -24,9 +24,11 @@ hiddenimports = [
     'core.module_source_parser.parser',
     'core.module_source_parser.writer',
     'core.validation.cross_validator',
+    'core.validation.troop_tree',
     'apps.mod_launcher.workspace_window',
     'apps.map_editor.map_editor',
     'apps.troop_equipment_editor.workbench',
+    'apps.troop_equipment_editor.troop_tree_view',
 ]
 
 a = Analysis(
