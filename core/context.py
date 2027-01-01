@@ -1,15 +1,39 @@
 import json
+import logging
 import subprocess
+import sys
 from pathlib import Path
 from dataclasses import dataclass, asdict, fields
-from typing import Optional
+from typing import List, Optional
 
-COMMON_WARBAND_PATHS = [
+logger = logging.getLogger(__name__)
+
+WINDOWS_WARBAND_PATHS = [
+    Path("C:/Program Files (x86)/Steam/steamapps/common/MountBlade Warband"),
+    Path("C:/Program Files/Steam/steamapps/common/MountBlade Warband"),
+    Path("C:/Program Files (x86)/Mount&Blade Warband"),
+    Path("C:/Program Files/Mount&Blade Warband"),
+    Path("C:/GOG Games/Mount & Blade Warband"),
+    Path("D:/SteamLibrary/steamapps/common/MountBlade Warband"),
+]
+
+LINUX_WARBAND_PATHS = [
     Path.home() / "GOG Games/Mount Blade Warband/game",
     Path.home() / ".steam/steam/steamapps/common/MountBlade Warband",
     Path.home() / ".local/share/Steam/steamapps/common/MountBlade Warband",
     Path.home() / ".wine/drive_c/Program Files (x86)/Mount&Blade Warband",
 ]
+
+
+def get_common_warband_paths(platform: Optional[str] = None) -> List[Path]:
+    """按当前操作系统优先返回常见 Warband 安装目录列表。"""
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("win"):
+        return list(WINDOWS_WARBAND_PATHS) + list(LINUX_WARBAND_PATHS)
+    return list(LINUX_WARBAND_PATHS) + list(WINDOWS_WARBAND_PATHS)
+
+
+COMMON_WARBAND_PATHS = get_common_warband_paths()
 
 
 def _find_git_dir_upward(start_path: Path) -> Optional[Path]:
@@ -101,24 +125,29 @@ class ProjectContext:
             if m_dir.parent.name.lower() == "modules":
                 wb_root = str(m_dir.parent.parent)
             else:
-                for candidate in COMMON_WARBAND_PATHS:
+                for candidate in get_common_warband_paths():
                     if candidate.exists():
                         wb_root = str(candidate)
                         break
 
         s_dir = str(Path(source_dir).resolve()) if source_dir else None
 
-        # 默认启动指令
+        # 默认启动指令（按平台区分原生 Windows vs Linux/Wine）
         launch_cmd = ""
         if wb_root:
-            sh_script = Path(wb_root) / "mb_warband.sh"
-            game_sh = Path(wb_root) / "game" / "mb_warband.sh"
-            if sh_script.exists():
-                launch_cmd = f'bash "{sh_script}"'
-            elif game_sh.exists():
-                launch_cmd = f'bash "{game_sh}"'
+            wb_path = Path(wb_root)
+            if sys.platform.startswith("win"):
+                exe_path = wb_path / "mb_warband.exe"
+                launch_cmd = f'"{exe_path}" -module "{m_dir.name}"'
             else:
-                launch_cmd = f'wine "{Path(wb_root) / "mb_warband.exe"}" -module "{m_dir.name}"'
+                sh_script = wb_path / "mb_warband.sh"
+                game_sh = wb_path / "game" / "mb_warband.sh"
+                if sh_script.exists():
+                    launch_cmd = f'bash "{sh_script}"'
+                elif game_sh.exists():
+                    launch_cmd = f'bash "{game_sh}"'
+                else:
+                    launch_cmd = f'wine "{wb_path / "mb_warband.exe"}" -module "{m_dir.name}"'
 
         config = ProjectConfig(
             project_name=m_dir.name,
@@ -169,7 +198,8 @@ class ProjectContext:
                     stderr=subprocess.DEVNULL,
                 ).strip()
                 r.git_dirty = len(status) > 0
-            except Exception:
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("Git status detection failed in %s: %s", git_dir.parent, exc)
                 r.git_branch = "unknown"
 
         return r

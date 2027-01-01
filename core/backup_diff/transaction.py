@@ -26,18 +26,20 @@ class Transaction:
         description: str,
         backup_dir: Path,
         original_mtime: Optional[float] = None,
+        encoding: str = "utf-8",
     ):
         self.target_file = target_file.resolve()
         self.new_content = new_content
         self.description = description
         self.backup_dir = backup_dir.resolve()
         self.original_mtime = original_mtime
+        self.encoding = encoding
         self.original_content = ""
         self.committed = False
         self.backup_created: Optional[Path] = None
 
         if self.target_file.exists():
-            with open(self.target_file, "r", encoding="utf-8", errors="replace") as f:
+            with open(self.target_file, "r", encoding=self.encoding, errors="replace") as f:
                 self.original_content = f.read()
 
     def get_diff(self) -> str:
@@ -88,11 +90,13 @@ class Transaction:
             shutil.copy2(self.target_file, backup_file)
             self.backup_created = backup_file
 
-        # 4. 写入临时文件并执行 POSIX 原子替换 (os.replace)
+        # 4. 写入临时文件并 fsync 落盘后执行 POSIX 原子替换 (os.replace)
         temp_file = self.target_file.with_name(f".{self.target_file.name}.{timestamp}_{nonce}.tmp")
         try:
-            with open(temp_file, "w", encoding="utf-8") as tf:
+            with open(temp_file, "w", encoding=self.encoding) as tf:
                 tf.write(self.new_content)
+                tf.flush()
+                os.fsync(tf.fileno())
             os.replace(temp_file, self.target_file)
             self.committed = True
         except Exception as e:

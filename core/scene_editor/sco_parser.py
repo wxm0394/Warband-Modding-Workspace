@@ -1,4 +1,5 @@
 import copy
+import json
 import math
 import os
 import shutil
@@ -11,6 +12,7 @@ from typing import List, Optional, Tuple
 from core.backup_diff.transaction import ConcurrencyConflictError
 
 SCO_MAGIC = -1234567
+SCO_MAX_VERSION = 10
 
 META_TYPE_NAMES = {
     0: "scene_prop",
@@ -242,7 +244,7 @@ def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
                 off += 4
                 if 0 <= num_faces <= 200_000:
                     faces: List[List[int]] = []
-                    for _ in range(num_faces):
+                    for face_idx in range(num_faces):
                         if off + 4 > len(payload):
                             break
                         (vcount,) = struct.unpack_from("<i", payload, off)
@@ -251,12 +253,28 @@ def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
                             break
                         f_verts = list(struct.unpack_from(f"<{vcount}i", payload, off))
                         off += vcount * 4
-                        # 标准战团面后附带邻接面(vcount*4) + flags(4) + 16 字节保留（若空间够则跳过）
                         faces.append(f_verts)
-                        # 检查下一条是否还带有邻接面（简易判断：若剩余足够且下一 int 不是 3/4）
-                        if off + vcount * 4 <= len(payload):
-                            peek_next = struct.unpack_from("<i", payload, off)[0]
-                            if peek_next not in (3, 4):
+                        # 标准战团面后可能附带邻接面(vcount*4)：结合剩余面数与落点合法性判断，减少误判
+                        if face_idx + 1 < num_faces and off + vcount * 4 + 4 <= len(payload):
+                            cand_no_adj = struct.unpack_from("<i", payload, off)[0]
+                            cand_with_adj = struct.unpack_from("<i", payload, off + vcount * 4)[0]
+                            no_adj_ok = cand_no_adj in (3, 4) and (
+                                off + 4 + cand_no_adj * 4 <= len(payload)
+                                and all(
+                                    0 <= vi < num_verts
+                                    for vi in struct.unpack_from(f"<{cand_no_adj}i", payload, off + 4)
+                                )
+                            )
+                            with_adj_ok = cand_with_adj in (3, 4) and (
+                                off + vcount * 4 + 4 + cand_with_adj * 4 <= len(payload)
+                                and all(
+                                    0 <= vi < num_verts
+                                    for vi in struct.unpack_from(
+                                        f"<{cand_with_adj}i", payload, off + vcount * 4 + 4
+                                    )
+                                )
+                            )
+                            if not no_adj_ok and with_adj_ok:
                                 off += vcount * 4
                     mesh.faces = faces
     except struct.error:
@@ -322,6 +340,8 @@ def parse_sco_bytes(data: bytes) -> ScoFile:
             raise ValueError("无效的 .sco 文件：头部截断")
         sco.version, num_objects = struct.unpack_from("<2i", data, off)
         off += 8
+        if sco.version < 0 or sco.version > SCO_MAX_VERSION:
+            raise ValueError(f"无效的 .sco 版本号: {sco.version}（支持范围 0..{SCO_MAX_VERSION}）")
     else:
         sco.has_magic = False
         sco.version = 0
@@ -458,13 +478,15 @@ def load_sco_file(file_path: Path) -> ScoFile:
     return parse_sco_bytes(file_path.read_bytes())
 
 
-def save_sco_file(
+def _atomic_write_sco_bytes(
     file_path: Path,
-    sco: ScoFile,
-    backup_dir: Path,
+    payload: bytes,
+    backup_dir: Optional[Path],
     original_mtime: Optional[float] = None,
+    description: str = "保存 .sco 场景文件",
 ) -> Optional[Path]:
-    """带并发冲突保护、微秒级原始字节备份与原子替换的 .sco 写入函数。"""
+    """统一二进制原子写入：并发 mtime 校验 + 微秒/nonce 备份 + flush/fsync + 异常清理 + changelog.jsonl。"""
+    file_path = Path(file_path)
     if original_mtime is not None and file_path.exists():
         current_mtime = file_path.stat().st_mtime
         if abs(current_mtime - original_mtime) > 1e-4:
@@ -472,19 +494,64 @@ def save_sco_file(
                 f"文件 {file_path.name} 已被外部修改，为防止覆盖冲突已中止保存，请重新载入场景。"
             )
 
-    backup_created: Optional[Path] = None
-    if file_path.exists():
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        backup_created = backup_dir / f"{file_path.name}.{ts}.bak"
-        shutil.copy2(file_path, backup_created)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    nonce = uuid.uuid4().hex[:6]
 
-    payload = serialize_sco_bytes(sco)
+    backup_created: Optional[Path] = None
+    bdir_resolved: Optional[Path] = None
+    if backup_dir is not None:
+        bdir_resolved = Path(backup_dir).resolve()
+        if file_path.exists():
+            bdir_resolved.mkdir(parents=True, exist_ok=True)
+            backup_created = bdir_resolved / f"{file_path.name}.{ts}_{nonce}.bak"
+            shutil.copy2(file_path, backup_created)
+
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-    tmp_path.write_bytes(payload)
-    os.replace(tmp_path, file_path)
+    tmp_path = file_path.with_name(f".{file_path.name}.{ts}_{nonce}.tmp")
+    try:
+        with open(tmp_path, "wb") as tf:
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, file_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    if bdir_resolved is not None:
+        bdir_resolved.mkdir(parents=True, exist_ok=True)
+        log_file = bdir_resolved / "changelog.jsonl"
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "file": str(file_path.resolve()),
+            "description": description,
+            "backup": str(backup_created) if backup_created else None,
+        }
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     return backup_created
+
+
+def save_sco_file(
+    file_path: Path,
+    sco: ScoFile,
+    backup_dir: Path,
+    original_mtime: Optional[float] = None,
+) -> Optional[Path]:
+    """带并发冲突保护、唯一临时文件、fsync、原始字节备份与 changelog 记录的原子 .sco 写入函数。"""
+    payload = serialize_sco_bytes(sco)
+    return _atomic_write_sco_bytes(
+        file_path=file_path,
+        payload=payload,
+        backup_dir=backup_dir,
+        original_mtime=original_mtime,
+        description=f"保存场景 {Path(file_path).name}",
+    )
 
 
 # 兼容别名
@@ -575,16 +642,8 @@ def save_sco_keep_rest(
     """
     无损局部写回 .sco：支持单独替换 AI-Mesh 或 Ground Paint 二进制块，
     其余原始字节块与 trailing_bytes 原样透传。
-    采用带时间戳与随机 nonce 的原子写回 + mtime 并发冲突检测（纯二进制安全）。
+    采用带时间戳与随机 nonce 的 fsync 原子写回 + mtime 并发冲突检测 + changelog 记录。
     """
-    target_path = Path(target_path)
-    if original_mtime is not None and target_path.exists():
-        current_mtime = target_path.stat().st_mtime
-        if abs(current_mtime - original_mtime) > 1e-4:
-            raise ConcurrencyConflictError(
-                f"文件 {target_path.name} 已被外部修改，为防止覆盖冲突已中止保存，请重新载入场景。"
-            )
-
     work_doc = copy.copy(sco_doc)
     if override_ai_blob is not None:
         work_doc.ai_mesh = _parse_ai_mesh_payload(override_ai_blob)
@@ -592,27 +651,14 @@ def save_sco_keep_rest(
         work_doc.raw_ground_paint_bytes = override_terrain_blob
         work_doc.elevation = _parse_ground_elevation_payload(override_terrain_blob)
 
-    backup_created: Optional[Path] = None
-    if target_path.exists() and backup_dir is not None:
-        backup_dir = Path(backup_dir)
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        nonce = uuid.uuid4().hex[:6]
-        backup_created = backup_dir / f"{target_path.name}.{ts}_{nonce}.bak"
-        shutil.copy2(target_path, backup_created)
-
     payload = serialize_sco_bytes(work_doc)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    nonce = uuid.uuid4().hex[:6]
-    tmp_path = target_path.with_name(f".{target_path.name}.{nonce}.tmp")
-    try:
-        tmp_path.write_bytes(payload)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return backup_created
+    return _atomic_write_sco_bytes(
+        file_path=target_path,
+        payload=payload,
+        backup_dir=backup_dir,
+        original_mtime=original_mtime,
+        description=f"局部保留写回场景 {Path(target_path).name}",
+    )
 
 
 def merge_terrain_keep_material(

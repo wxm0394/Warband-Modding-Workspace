@@ -13,12 +13,18 @@ from core.compiled_txt_parser.scripts_patcher import (
     parse_scripts_center_factions,
 )
 
-# ==================== Linux DRM / NVIDIA 驱动崩溃防御 ====================
-# 强制 PyQt5 使用纯 CPU 软件光栅引擎，禁用 DRI3/GLX 硬件探测与设备打开
-os.environ["QT_XCB_FORCE_SOFTWARE_OPENGL"] = "1"
-os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
-os.environ["QT_QUICK_BACKEND"] = "software"
-# =======================================================================
+# ==================== 可选软件 OpenGL 回退 ====================
+# 仅在显式开启 WARBAND_FORCE_SOFTWARE_GL=1 / --software-gl / offscreen 时启用软件渲染，
+# 默认保留正常桌面环境的 GPU 硬件加速。
+if (
+    os.environ.get("WARBAND_FORCE_SOFTWARE_GL", "").strip().lower() in ("1", "true", "yes", "on")
+    or "--software-gl" in sys.argv
+    or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+):
+    os.environ.setdefault("QT_XCB_FORCE_SOFTWARE_OPENGL", "1")
+    os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+    os.environ.setdefault("QT_QUICK_BACKEND", "software")
+# ===============================================================
 
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
