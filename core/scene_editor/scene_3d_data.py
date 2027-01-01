@@ -4,6 +4,11 @@ from typing import Dict, List, Optional, Tuple
 from core.scene_editor.sco_parser import ScoFile, ScoGroundElevation, ScoMissionObject
 from core.scene_editor.brf_indexer import ScenePropRecord, SceneRecord
 from core.scene_editor.brf_geometry import BrfGeometry, make_unit_box_geometry
+from core.scene_editor.terrain_code import (
+    compose_terrain_elevation,
+    generate_base_terrain,
+    parse_terrain_code,
+)
 
 
 def transform_point(obj: ScoMissionObject, pt: Tuple[float, float, float]) -> Tuple[float, float, float]:
@@ -167,11 +172,37 @@ def build_scene_3d_snapshot(
     brf_meshes: Optional[Dict[str, BrfGeometry]] = None,
     brf_bodies: Optional[Dict[str, BrfGeometry]] = None,
     flagged_indices: Optional[Dict[int, str]] = None,
+    terrain_code: Optional[str] = None,
+    apply_base_terrain: bool = True,
 ) -> Scene3DSnapshot:
     """将 .sco、scenes.txt、scene_props.txt 与 BRF 几何汇总为可直接渲染的 3D 快照。"""
     snap = Scene3DSnapshot()
     bounds = scene_record.bounds if scene_record else None
-    snap.terrain = build_terrain_triangles(sco.elevation, bounds=bounds)
+
+    effective_elevation = sco.elevation
+    if apply_base_terrain and terrain_code:
+        try:
+            tc_info = parse_terrain_code(terrain_code)
+        except ValueError:
+            tc_info = None
+        if tc_info is not None and not tc_info.is_empty:
+            base_grid = generate_base_terrain(tc_info)
+            if base_grid.is_valid():
+                if sco.elevation.is_valid():
+                    composed = compose_terrain_elevation(
+                        base_grid,
+                        sco.elevation.heights,
+                        sco.elevation.size_x,
+                        sco.elevation.size_y,
+                    )
+                    effective_elevation = composed.to_ground_elevation(
+                        bounds=bounds,
+                        polygon_size=tc_info.polygon_size,
+                    )
+                else:
+                    effective_elevation = base_grid.to_ground_elevation()
+
+    snap.terrain = build_terrain_triangles(effective_elevation, bounds=bounds)
 
     # AI-Mesh 三角化
     snap.aimesh_vertices = list(sco.ai_mesh.vertices)
