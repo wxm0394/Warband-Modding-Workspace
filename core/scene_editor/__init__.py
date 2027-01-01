@@ -1,5 +1,9 @@
 from core.scene_editor.sco_parser import (
     SCO_MAGIC,
+    GROUND_PAINT_MAGIC,
+    GROUND_PAINT_ELEVATION_MAGIC,
+    GROUND_PAINT_LEVELING_MAGIC,
+    AI_MESH_NO_FACE,
     META_TYPE_NAMES,
     ScoMissionObject,
     ScoAiMesh,
@@ -79,6 +83,10 @@ from core.scene_editor.sco_reindex import (
 
 __all__ = [
     "SCO_MAGIC",
+    "GROUND_PAINT_MAGIC",
+    "GROUND_PAINT_ELEVATION_MAGIC",
+    "GROUND_PAINT_LEVELING_MAGIC",
+    "AI_MESH_NO_FACE",
     "META_TYPE_NAMES",
     "ScoMissionObject",
     "ScoAiMesh",

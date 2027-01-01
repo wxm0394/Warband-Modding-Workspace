@@ -8,10 +8,15 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from core.backup_diff.transaction import ConcurrencyConflictError
 
-SCO_MAGIC = -1234567
+# 真实 Mount & Blade: Warband .sco 二进制魔数
+SCO_MAGIC = -717                         # 0xFFFFFD33 (LE: 33 FD FF FF)
+GROUND_PAINT_MAGIC = -11873882           # 0xFF4AD1A6 (LE: A6 D1 4A FF)
+GROUND_PAINT_ELEVATION_MAGIC = -7793     # 0xFFFFE18F (ground_elevation float32 高度图)
+GROUND_PAINT_LEVELING_MAGIC = -12565     # 0xFFFFCEEB (ground_leveling / 顶点色染色层)
+AI_MESH_NO_FACE = -10000                 # 边界边缺失邻接面的战团哨兵值
 SCO_MAX_VERSION = 10
 
 META_TYPE_NAMES = {
@@ -166,6 +171,7 @@ class ScoFile:
     elevation: ScoGroundElevation = field(default_factory=ScoGroundElevation)
     raw_ground_paint_bytes: bytes = b""
     trailing_bytes: bytes = b""
+    has_ai_mesh_section: bool = False
 
     def get_ground_z(
         self,
@@ -213,7 +219,23 @@ def yaw_from_basis(rot_s: Tuple[float, float, float], rot_f: Tuple[float, float,
 
 
 def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
-    """安全解析标准 Warband AI-Mesh 顶点与面数据；格式不符时仍完整保留 raw_bytes。"""
+    """
+    安全解析真实 Warband AI-Mesh 顶点与面数据；格式不符时仍完整保留 raw_bytes。
+
+    标准 Warband AI-Mesh 布局：
+      uint32 vertex_count
+      float32[3] * vertex_count
+      uint32 edge_count
+      int32[5] * edge_count   (face_count, vtx_a, vtx_b, face_idx_r, face_idx_l)
+      uint32 face_count
+      for each face:
+        uint32 vtx_and_edge_count
+        uint32 vertices[vtx_and_edge_count]
+        uint32 edges[vtx_and_edge_count]
+        uint32 has_more
+        if has_more != 0:
+          uint32 ai_mesh_id
+    """
     mesh = ScoAiMesh(raw_bytes=payload)
     if len(payload) < 4:
         return mesh
@@ -231,96 +253,251 @@ def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
             verts.append((vx, vy, vz))
         mesh.vertices = verts
 
-        # 跳过 edges 段（若存在标准结构: num_edges + 每条边 4*int32 + 4*int32/flags 视版本而定）
-        # 优先尝试解析紧邻的 faces（简洁测试格式或标准格式）
-        if off + 4 <= len(payload):
-            (num_edges,) = struct.unpack_from("<i", payload, off)
-            off += 4
-            # 战团标准 AI-Mesh edge: 4 ints (start_v, end_v, left_f, right_f) + 1 int unused = 20 bytes
-            edge_bytes = num_edges * 20
-            if 0 <= num_edges <= 400_000 and off + edge_bytes + 4 <= len(payload):
-                off += edge_bytes
-                (num_faces,) = struct.unpack_from("<i", payload, off)
-                off += 4
-                if 0 <= num_faces <= 200_000:
-                    faces: List[List[int]] = []
-                    for face_idx in range(num_faces):
-                        if off + 4 > len(payload):
-                            break
-                        (vcount,) = struct.unpack_from("<i", payload, off)
-                        off += 4
-                        if vcount < 3 or vcount > 4 or off + vcount * 4 > len(payload):
-                            break
-                        f_verts = list(struct.unpack_from(f"<{vcount}i", payload, off))
-                        off += vcount * 4
-                        faces.append(f_verts)
-                        # 标准战团面后可能附带邻接面(vcount*4)：结合剩余面数与落点合法性判断，减少误判
-                        if face_idx + 1 < num_faces and off + vcount * 4 + 4 <= len(payload):
-                            cand_no_adj = struct.unpack_from("<i", payload, off)[0]
-                            cand_with_adj = struct.unpack_from("<i", payload, off + vcount * 4)[0]
-                            no_adj_ok = cand_no_adj in (3, 4) and (
-                                off + 4 + cand_no_adj * 4 <= len(payload)
-                                and all(
-                                    0 <= vi < num_verts
-                                    for vi in struct.unpack_from(f"<{cand_no_adj}i", payload, off + 4)
-                                )
-                            )
-                            with_adj_ok = cand_with_adj in (3, 4) and (
-                                off + vcount * 4 + 4 + cand_with_adj * 4 <= len(payload)
-                                and all(
-                                    0 <= vi < num_verts
-                                    for vi in struct.unpack_from(
-                                        f"<{cand_with_adj}i", payload, off + vcount * 4 + 4
-                                    )
-                                )
-                            )
-                            if not no_adj_ok and with_adj_ok:
-                                off += vcount * 4
-                    mesh.faces = faces
+        if off + 4 > len(payload):
+            return mesh
+        (num_edges,) = struct.unpack_from("<i", payload, off)
+        off += 4
+        edge_bytes = num_edges * 20
+        if num_edges < 0 or num_edges > 400_000 or off + edge_bytes + 4 > len(payload):
+            return mesh
+        off += edge_bytes
+
+        (num_faces,) = struct.unpack_from("<i", payload, off)
+        off += 4
+        if num_faces < 0 or num_faces > 200_000:
+            return mesh
+
+        faces_start = off
+
+        # 优先按真实战团格式严格解析（含 edges[] 与 has_more / ai_mesh_id）
+        faces_wb: List[List[int]] = []
+        cur = faces_start
+        wb_ok = True
+        for _ in range(num_faces):
+            if cur + 4 > len(payload):
+                wb_ok = False
+                break
+            (vcount,) = struct.unpack_from("<I", payload, cur)
+            cur += 4
+            if vcount < 3 or vcount > 16 or cur + vcount * 8 + 4 > len(payload):
+                wb_ok = False
+                break
+            f_verts = list(struct.unpack_from(f"<{vcount}I", payload, cur))
+            cur += vcount * 4
+            # 跳过 edges[vcount]
+            cur += vcount * 4
+            (has_more,) = struct.unpack_from("<I", payload, cur)
+            cur += 4
+            if has_more != 0:
+                if cur + 4 > len(payload):
+                    wb_ok = False
+                    break
+                cur += 4  # ai_mesh_id
+            faces_wb.append(f_verts)
+
+        if wb_ok and cur == len(payload):
+            mesh.faces = faces_wb
+            return mesh
+
+        # 兼容回退：无 edges/has_more 的极简合成载荷（仅含 vcount + vertices）
+        faces_simple: List[List[int]] = []
+        cur = faces_start
+        simple_ok = True
+        for _ in range(num_faces):
+            if cur + 4 > len(payload):
+                simple_ok = False
+                break
+            (vcount,) = struct.unpack_from("<i", payload, cur)
+            cur += 4
+            if vcount < 3 or vcount > 16 or cur + vcount * 4 > len(payload):
+                simple_ok = False
+                break
+            f_verts = list(struct.unpack_from(f"<{vcount}i", payload, cur))
+            cur += vcount * 4
+            faces_simple.append(f_verts)
+
+        if simple_ok and cur == len(payload):
+            mesh.faces = faces_simple
     except struct.error:
         pass
     return mesh
 
 
-def _parse_ground_elevation_payload(payload: bytes) -> ScoGroundElevation:
-    """从 Ground Paint 二进制块中提取 ground_elevation 浮点高度图（若存在）。"""
-    elev = ScoGroundElevation()
-    if len(payload) < 16:
-        return elev
+def _is_elevation_layer(layer_no: int, layer_name: str) -> bool:
+    return layer_no == GROUND_PAINT_ELEVATION_MAGIC or layer_name == "ground_elevation"
 
+
+def _is_leveling_layer(layer_no: int, layer_name: str) -> bool:
+    return layer_no == GROUND_PAINT_LEVELING_MAGIC or layer_name == "ground_leveling"
+
+
+@dataclass
+class _GroundPaintLayer:
+    layer_no: int
+    name: str
+    enabled: int = 1
+    raw_rle_bytes: bytes = b""
+    elevation_values: Optional[List[float]] = None
+
+
+def _encode_elevation_rle(values: List[float]) -> bytes:
+    """将 ground_elevation 浮点高度数组编码为真实 Warband Ground Paint RLE 块。"""
+    n = len(values)
+    if n == 0:
+        return b""
+    if all(v == 0.0 for v in values):
+        return struct.pack("<I", n)
+    # 与战团引擎及 Scotoleon 一致：rle=0, elem_count=n, 后接 n 个 float32
+    return struct.pack("<2I", 0, n) + struct.pack(f"<{n}f", *[float(v) for v in values])
+
+
+def _parse_ground_paint_block(
+    payload: bytes,
+) -> Optional[Tuple[int, int, int, List[_GroundPaintLayer], bytes]]:
+    """
+    解析真实 Warband Ground Paint 二进制块（保留 magic、尺寸、全部图层原始 RLE 字节与尾字节）。
+
+    标准 Warband Ground Paint 布局：
+      int32  magic        = GROUND_PAINT_MAGIC (-11873882 / 0xFF4AD1A6)
+      uint32 section_size = 后续字节长度
+      uint32 num_layers
+      uint32 size_x       (scene_width)
+      uint32 size_y       (scene_height)
+      for each layer:
+        int32  layer_no   (0..10 材质权重 uint8, -7793 高程 float32, -12565 顶点色 uint32)
+        uint32 name_len
+        bytes  name[name_len]
+        uint32 enabled    (0=空层无后续数据, 非0=后接稀疏 RLE 块直到凑满 size_x*size_y)
+    """
+    if len(payload) < 20:
+        return None
     try:
         off = 0
-        magic, size_x, size_y, num_layers = struct.unpack_from("<4i", payload, off)
-        off += 16
-        if size_x < 2 or size_y < 2 or size_x > 1024 or size_y > 1024 or num_layers < 0 or num_layers > 64:
-            return elev
+        magic, section_size, num_layers, size_x, size_y = struct.unpack_from("<i4I", payload, off)
+        off += 20
+        if magic != GROUND_PAINT_MAGIC:
+            return None
+        if (
+            size_x < 2
+            or size_y < 2
+            or size_x > 2048
+            or size_y > 2048
+            or num_layers > 128
+        ):
+            return None
+        block_end = 8 + section_size
+        if block_end > len(payload) or block_end < 20:
+            return None
 
         cell_count = size_x * size_y
+        layers: List[_GroundPaintLayer] = []
         for _ in range(num_layers):
-            if off + 8 > len(payload):
-                break
-            (layer_no,) = struct.unpack_from("<i", payload, off)
-            off += 4
-            (name_len,) = struct.unpack_from("<i", payload, off)
-            off += 4
-            if name_len < 0 or name_len > 256 or off + name_len > len(payload):
-                break
-            layer_name = payload[off : off + name_len].decode("ascii", errors="ignore")
+            if off + 8 > block_end:
+                return None
+            layer_no, name_len = struct.unpack_from("<iI", payload, off)
+            off += 8
+            if name_len > 256 or off + name_len + 4 > block_end:
+                return None
+            name = payload[off : off + name_len].decode("ascii", errors="ignore")
             off += name_len
+            (enabled,) = struct.unpack_from("<I", payload, off)
+            off += 4
 
-            if layer_no == -1 or layer_name == "ground_elevation":
-                if off + cell_count * 4 <= len(payload):
-                    elev.size_x = size_x
-                    elev.size_y = size_y
-                    elev.heights = list(struct.unpack_from(f"<{cell_count}f", payload, off))
-                break
-            else:
-                # 其他普通图层为 cell_count 个 float32 权重
-                if off + cell_count * 4 > len(payload):
+            if enabled == 0:
+                layers.append(_GroundPaintLayer(layer_no=layer_no, name=name, enabled=0))
+                continue
+
+            is_elev = _is_elevation_layer(layer_no, name)
+            is_color = _is_leveling_layer(layer_no, name)
+            elem_size = 4 if (is_elev or is_color) else 1
+
+            rle_start = off
+            remaining = cell_count
+            elev_vals: Optional[List[float]] = [] if is_elev else None
+
+            while remaining > 0:
+                if off + 4 > block_end:
+                    return None
+                (rle_skip,) = struct.unpack_from("<I", payload, off)
+                off += 4
+                if rle_skip > remaining:
+                    return None
+                if elev_vals is not None and rle_skip > 0:
+                    elev_vals.extend([0.0] * rle_skip)
+                remaining -= rle_skip
+                if remaining <= 0:
                     break
-                off += cell_count * 4
+
+                if off + 4 > block_end:
+                    return None
+                (elem_count,) = struct.unpack_from("<I", payload, off)
+                off += 4
+                if elem_count == 0 or elem_count > remaining:
+                    return None
+                byte_len = elem_count * elem_size
+                if off + byte_len > block_end:
+                    return None
+                if elev_vals is not None:
+                    elev_vals.extend(struct.unpack_from(f"<{elem_count}f", payload, off))
+                off += byte_len
+                remaining -= elem_count
+
+            raw_rle = payload[rle_start:off]
+            layers.append(
+                _GroundPaintLayer(
+                    layer_no=layer_no,
+                    name=name,
+                    enabled=enabled,
+                    raw_rle_bytes=raw_rle,
+                    elevation_values=elev_vals,
+                )
+            )
+
+        tail = payload[off:]
+        return magic, size_x, size_y, layers, tail
     except struct.error:
-        pass
+        return None
+
+
+def _serialize_ground_paint_block(
+    magic: int,
+    size_x: int,
+    size_y: int,
+    layers: List[_GroundPaintLayer],
+    tail: bytes = b"",
+) -> bytes:
+    """将 Ground Paint 图层列表序列化为真实 Warband 二进制块（自动计算 section_size）。"""
+    body_chunks: List[bytes] = [struct.pack("<3I", len(layers), size_x, size_y)]
+    for layer in layers:
+        name_bytes = layer.name.encode("ascii", errors="ignore")
+        body_chunks.append(struct.pack("<iI", layer.layer_no, len(name_bytes)))
+        body_chunks.append(name_bytes)
+        body_chunks.append(struct.pack("<I", layer.enabled))
+        if layer.enabled != 0:
+            if layer.raw_rle_bytes:
+                body_chunks.append(layer.raw_rle_bytes)
+            elif layer.elevation_values is not None:
+                body_chunks.append(_encode_elevation_rle(layer.elevation_values))
+    if tail:
+        body_chunks.append(tail)
+    body = b"".join(body_chunks)
+    return struct.pack("<iI", magic, len(body)) + body
+
+
+def _parse_ground_elevation_payload(payload: bytes) -> ScoGroundElevation:
+    """从真实 Warband Ground Paint 二进制块中提取 ground_elevation 浮点高度图（若存在）。"""
+    elev = ScoGroundElevation()
+    parsed = _parse_ground_paint_block(payload)
+    if parsed is None:
+        return elev
+    _magic, size_x, size_y, layers, _tail = parsed
+    for lyr in layers:
+        if _is_elevation_layer(lyr.layer_no, lyr.name) and lyr.elevation_values is not None:
+            if len(lyr.elevation_values) == size_x * size_y:
+                elev.size_x = size_x
+                elev.size_y = size_y
+                elev.heights = list(lyr.elevation_values)
+            break
     return elev
 
 
@@ -399,30 +576,31 @@ def parse_sco_bytes(data: bytes) -> ScoFile:
             )
         )
 
-    # 读取 AI-Mesh 块（带 4 字节长度前缀）
+    # 读取 AI-Mesh 块（v4+ 带 4 字节 section_size 前缀；若此处直接是 GROUND_PAINT_MAGIC 则跳过 AI-Mesh）
     if off + 4 <= len(data):
-        (ai_size,) = struct.unpack_from("<i", data, off)
-        off += 4
-        if 0 <= ai_size <= len(data) - off:
-            ai_payload = data[off : off + ai_size]
-            off += ai_size
-            sco.ai_mesh = _parse_ai_mesh_payload(ai_payload)
-        else:
-            # 异常偏移时作为尾部保留，不强行破坏
-            sco.trailing_bytes = data[off - 4 :]
-            return sco
+        (next_int,) = struct.unpack_from("<i", data, off)
+        if next_int != GROUND_PAINT_MAGIC:
+            ai_size = next_int
+            if 0 <= ai_size <= len(data) - (off + 4):
+                off += 4
+                ai_payload = data[off : off + ai_size]
+                off += ai_size
+                sco.has_ai_mesh_section = True
+                sco.ai_mesh = _parse_ai_mesh_payload(ai_payload)
+            else:
+                sco.trailing_bytes = data[off:]
+                return sco
 
-    # 读取 Ground Paint 块（带 4 字节长度前缀）
-    if off + 4 <= len(data):
-        (gp_size,) = struct.unpack_from("<i", data, off)
-        off += 4
-        if 0 <= gp_size <= len(data) - off:
-            gp_payload = data[off : off + gp_size]
-            off += gp_size
-            sco.raw_ground_paint_bytes = gp_payload
-            sco.elevation = _parse_ground_elevation_payload(gp_payload)
+    # 读取 Ground Paint 块（真实战团格式：直接以 GROUND_PAINT_MAGIC + section_size 开头，无外层长度前缀）
+    if off + 8 <= len(data):
+        gp_magic, gp_section_size = struct.unpack_from("<iI", data, off)
+        if gp_magic == GROUND_PAINT_MAGIC and gp_section_size <= len(data) - (off + 8):
+            gp_block = data[off : off + 8 + gp_section_size]
+            off += 8 + gp_section_size
+            sco.raw_ground_paint_bytes = gp_block
+            sco.elevation = _parse_ground_elevation_payload(gp_block)
         else:
-            sco.trailing_bytes = data[off - 4 :]
+            sco.trailing_bytes = data[off:]
             return sco
 
     if off < len(data):
@@ -432,7 +610,7 @@ def parse_sco_bytes(data: bytes) -> ScoFile:
 
 
 def serialize_sco_bytes(sco: ScoFile) -> bytes:
-    """将 ScoFile 序列化为标准 Warband .sco 二进制字节流，完整保留 AI-Mesh 与 Ground Paint。"""
+    """将 ScoFile 序列化为真实 Warband .sco 二进制字节流，完整保留 AI-Mesh 与 Ground Paint。"""
     chunks: List[bytes] = []
     if sco.has_magic:
         chunks.append(struct.pack("<3i", SCO_MAGIC, sco.version, len(sco.objects)))
@@ -459,13 +637,19 @@ def serialize_sco_bytes(sco: ScoFile) -> bytes:
         if sco.version >= 3:
             chunks.append(struct.pack("<3f", obj.scale[0], obj.scale[1], obj.scale[2]))
 
-    # 仅当原始流存在 AI-Mesh / Ground Paint 或非空时写出长度头
     ai_raw = sco.ai_mesh.raw_bytes
+    if not ai_raw and (sco.ai_mesh.vertices or sco.ai_mesh.faces):
+        ai_raw = serialize_ai_mesh_bytes(sco.ai_mesh)
     gp_raw = sco.raw_ground_paint_bytes
-    if ai_raw or gp_raw or sco.has_magic:
+
+    # 真实战团格式：v4 有 AI-Mesh 或存在 Ground Paint 时必须先写出 AI-Mesh 长度前缀与载荷
+    write_ai_section = bool(ai_raw) or sco.has_ai_mesh_section or (sco.version >= 4 and bool(gp_raw))
+    if write_ai_section:
         chunks.append(struct.pack("<i", len(ai_raw)))
         chunks.append(ai_raw)
-        chunks.append(struct.pack("<i", len(gp_raw)))
+
+    # 真实战团格式：Ground Paint 块自身以 [GROUND_PAINT_MAGIC, section_size] 开头，不额外加长度前缀；室内场景无 Ground Paint 时直接结束
+    if gp_raw:
         chunks.append(gp_raw)
 
     if sco.trailing_bytes:
@@ -559,74 +743,60 @@ ScoDocument = ScoFile
 
 
 def serialize_ai_mesh_bytes(ai_mesh: ScoAiMesh) -> bytes:
-    """将 ScoAiMesh 顶点与面重新序列化为紧凑合法的 Warband AI-Mesh 二进制载荷。"""
-    chunks: List[bytes] = [struct.pack("<i", len(ai_mesh.vertices))]
+    """
+    将 ScoAiMesh 顶点与面重建边表并序列化为真实 Warband AI-Mesh 二进制载荷：
+    包含 vertices、重算后的半边邻接表 edges（边界边补 -10000），以及每面的 vertices + edges + has_more(=0)。
+    """
+    valid_faces = [[int(vi) for vi in face] for face in ai_mesh.faces if 3 <= len(face) <= 16]
+
+    edges_list: List[Tuple[int, int, List[int]]] = []
+    directed_lookup: Dict[Tuple[int, int], int] = {}
+    undirected_lookup: Dict[Tuple[int, int], int] = {}
+    edges_in_face: List[List[int]] = []
+
+    for fi, face in enumerate(valid_faces):
+        f_edge_indices: List[int] = []
+        n = len(face)
+        for j in range(n):
+            a = face[j]
+            b = face[(j + 1) % n]
+            rev_key = (b, a)
+            undir_key = (a, b) if a <= b else (b, a)
+            if rev_key in directed_lookup and len(edges_list[directed_lookup[rev_key]][2]) < 2:
+                eidx = directed_lookup[rev_key]
+                edges_list[eidx][2].append(fi)
+                f_edge_indices.append(eidx)
+            elif undir_key in undirected_lookup and len(edges_list[undirected_lookup[undir_key]][2]) < 2:
+                eidx = undirected_lookup[undir_key]
+                edges_list[eidx][2].append(fi)
+                f_edge_indices.append(eidx)
+            else:
+                eidx = len(edges_list)
+                edges_list.append((a, b, [fi]))
+                directed_lookup[(a, b)] = eidx
+                undirected_lookup.setdefault(undir_key, eidx)
+                f_edge_indices.append(eidx)
+        edges_in_face.append(f_edge_indices)
+
+    chunks: List[bytes] = [struct.pack("<I", len(ai_mesh.vertices))]
     for vx, vy, vz in ai_mesh.vertices:
         chunks.append(struct.pack("<3f", float(vx), float(vy), float(vz)))
-    chunks.append(struct.pack("<i", 0))  # 0 explicit edges
-    chunks.append(struct.pack("<i", len(ai_mesh.faces)))
-    for face in ai_mesh.faces:
+
+    chunks.append(struct.pack("<I", len(edges_list)))
+    for vtx_a, vtx_b, face_refs in edges_list:
+        face_cnt = len(face_refs)
+        f0 = face_refs[0]
+        f1 = face_refs[1] if face_cnt >= 2 else AI_MESH_NO_FACE
+        chunks.append(struct.pack("<5i", face_cnt, vtx_a, vtx_b, f0, f1))
+
+    chunks.append(struct.pack("<I", len(valid_faces)))
+    for fi, face in enumerate(valid_faces):
         vcount = len(face)
-        if 3 <= vcount <= 4:
-            chunks.append(struct.pack(f"<{1 + vcount}i", vcount, *[int(vi) for vi in face]))
-    return b"".join(chunks)
+        chunks.append(struct.pack("<I", vcount))
+        chunks.append(struct.pack(f"<{vcount}I", *face))
+        chunks.append(struct.pack(f"<{vcount}I", *edges_in_face[fi]))
+        chunks.append(struct.pack("<I", 0))  # has_more = 0
 
-
-@dataclass
-class _GroundPaintLayer:
-    layer_no: int
-    name: str
-    values: List[float]
-
-
-def _parse_ground_paint_block(payload: bytes) -> Optional[Tuple[int, int, int, List[_GroundPaintLayer], bytes]]:
-    """解析 Ground Paint 块的所有图层（保留 magic、尺寸、全部图层与尾字节）。"""
-    if len(payload) < 16:
-        return None
-    try:
-        off = 0
-        magic, size_x, size_y, num_layers = struct.unpack_from("<4i", payload, off)
-        off += 16
-        if size_x < 2 or size_y < 2 or size_x > 1024 or size_y > 1024 or num_layers < 0 or num_layers > 64:
-            return None
-        cell_count = size_x * size_y
-        layers: List[_GroundPaintLayer] = []
-        for _ in range(num_layers):
-            if off + 8 > len(payload):
-                return None
-            layer_no, name_len = struct.unpack_from("<2i", payload, off)
-            off += 8
-            if name_len < 0 or name_len > 256 or off + name_len > len(payload):
-                return None
-            name = payload[off : off + name_len].decode("ascii", errors="ignore")
-            off += name_len
-            byte_len = cell_count * 4
-            if off + byte_len > len(payload):
-                return None
-            values = list(struct.unpack_from(f"<{cell_count}f", payload, off))
-            off += byte_len
-            layers.append(_GroundPaintLayer(layer_no=layer_no, name=name, values=values))
-        tail = payload[off:]
-        return magic, size_x, size_y, layers, tail
-    except struct.error:
-        return None
-
-
-def _serialize_ground_paint_block(
-    magic: int,
-    size_x: int,
-    size_y: int,
-    layers: List[_GroundPaintLayer],
-    tail: bytes = b"",
-) -> bytes:
-    chunks: List[bytes] = [struct.pack("<4i", magic, size_x, size_y, len(layers))]
-    for layer in layers:
-        name_bytes = layer.name.encode("ascii", errors="ignore")
-        chunks.append(struct.pack("<2i", layer.layer_no, len(name_bytes)))
-        chunks.append(name_bytes)
-        chunks.append(struct.pack(f"<{len(layer.values)}f", *layer.values))
-    if tail:
-        chunks.append(tail)
     return b"".join(chunks)
 
 
@@ -647,6 +817,7 @@ def save_sco_keep_rest(
     work_doc = copy.copy(sco_doc)
     if override_ai_blob is not None:
         work_doc.ai_mesh = _parse_ai_mesh_payload(override_ai_blob)
+        work_doc.has_ai_mesh_section = True
     if override_terrain_blob is not None:
         work_doc.raw_ground_paint_bytes = override_terrain_blob
         work_doc.elevation = _parse_ground_elevation_payload(override_terrain_blob)
@@ -669,7 +840,7 @@ def merge_terrain_keep_material(
 ) -> Tuple[ScoFile, str]:
     """
     将 src_doc 的高程层（ground_elevation）覆盖到 dst_doc 上，
-    同时完整保留 dst_doc 的全部地面材质涂抹层（ground_paint layers）。
+    同时完整保留 dst_doc 的全部地面材质涂抹层（ground_paint layers 原始 RLE 字节无损透传）。
     返回 (新 ScoFile 副本, 诊断说明)。
     """
     src_parsed = _parse_ground_paint_block(src_doc.raw_ground_paint_bytes)
@@ -680,8 +851,8 @@ def merge_terrain_keep_material(
     if src_parsed is not None:
         _smagic, src_sx, src_sy, src_layers, _stail = src_parsed
         for lyr in src_layers:
-            if lyr.layer_no == -1 or lyr.name == "ground_elevation":
-                src_elev_values = list(lyr.values)
+            if _is_elevation_layer(lyr.layer_no, lyr.name) and lyr.elevation_values is not None:
+                src_elev_values = list(lyr.elevation_values)
                 break
 
     if src_elev_values is None:
@@ -696,9 +867,14 @@ def merge_terrain_keep_material(
     dst_parsed = _parse_ground_paint_block(dst_doc.raw_ground_paint_bytes)
 
     if dst_parsed is None:
-        # 目标没有地面材质块，直接用源高程新建单层 ground_paint
-        new_layer = _GroundPaintLayer(layer_no=-1, name="ground_elevation", values=list(src_elev_values))
-        new_gp = _serialize_ground_paint_block(-123456, src_sx, src_sy, [new_layer])
+        # 目标没有地面材质块，直接用源高程新建真实战团格式单层 ground_paint
+        new_layer = _GroundPaintLayer(
+            layer_no=GROUND_PAINT_ELEVATION_MAGIC,
+            name="ground_elevation",
+            enabled=1,
+            elevation_values=list(src_elev_values),
+        )
+        new_gp = _serialize_ground_paint_block(GROUND_PAINT_MAGIC, src_sx, src_sy, [new_layer])
         out_doc.raw_ground_paint_bytes = new_gp
         out_doc.elevation = _parse_ground_elevation_payload(new_gp)
         return out_doc, f"目标无原有地面材质层，已直接写入源高程 ({src_sx}x{src_sy})"
@@ -721,27 +897,43 @@ def merge_terrain_keep_material(
                 z = src_grid.get_ground_z(vx, vy, bounds=src_bounds)
                 resampled.append(float(z if z is not None else 0.0))
         final_elev = resampled
+        mat_count = sum(1 for l in dst_layers if not _is_elevation_layer(l.layer_no, l.name))
         note = (
             f"已将源高程由 {src_sx}x{src_sy} 双线性重采样至 {dst_sx}x{dst_sy} 并覆盖，"
-            f"完整保留目标 {sum(1 for l in dst_layers if l.layer_no != -1 and l.name != 'ground_elevation')} 个材质层"
+            f"完整保留目标 {mat_count} 个材质层"
         )
     else:
         final_elev = list(src_elev_values)
+        mat_count = sum(1 for l in dst_layers if not _is_elevation_layer(l.layer_no, l.name))
         note = (
             f"高程网格精确匹配 ({dst_sx}x{dst_sy})，已替换高程层并保留目标 "
-            f"{sum(1 for l in dst_layers if l.layer_no != -1 and l.name != 'ground_elevation')} 个材质层"
+            f"{mat_count} 个材质层"
         )
 
     replaced = False
     new_layers: List[_GroundPaintLayer] = []
     for lyr in dst_layers:
-        if lyr.layer_no == -1 or lyr.name == "ground_elevation":
-            new_layers.append(_GroundPaintLayer(layer_no=lyr.layer_no, name=lyr.name, values=final_elev))
+        if _is_elevation_layer(lyr.layer_no, lyr.name):
+            new_layers.append(
+                _GroundPaintLayer(
+                    layer_no=lyr.layer_no,
+                    name=lyr.name,
+                    enabled=1,
+                    elevation_values=final_elev,
+                )
+            )
             replaced = True
         else:
             new_layers.append(lyr)
     if not replaced:
-        new_layers.append(_GroundPaintLayer(layer_no=-1, name="ground_elevation", values=final_elev))
+        new_layers.append(
+            _GroundPaintLayer(
+                layer_no=GROUND_PAINT_ELEVATION_MAGIC,
+                name="ground_elevation",
+                enabled=1,
+                elevation_values=final_elev,
+            )
+        )
 
     new_gp = _serialize_ground_paint_block(d_magic, dst_sx, dst_sy, new_layers, d_tail)
     out_doc.raw_ground_paint_bytes = new_gp
