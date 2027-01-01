@@ -1,3 +1,4 @@
 PyQt5>=5.15.0
-# 可选 GPU 3D 加速后端；若未安装，3D 场景视口将自动使用零依赖纯 PyQt5 软渲染引擎
-PyOpenGL>=3.1.6
+# Optional GPU 3D acceleration backend (uncomment or run `pip install PyOpenGL>=3.1.6`).
+# Without PyOpenGL, the 3D scene viewport automatically falls back to the zero-dep pure-PyQt5 software rasterizer.
+# PyOpenGL>=3.1.6

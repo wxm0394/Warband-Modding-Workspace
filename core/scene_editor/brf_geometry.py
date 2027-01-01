@@ -13,6 +13,52 @@ from core.scene_editor.brf_indexer import (
 from core.scene_editor.sco_parser import ScoFile
 
 
+def _is_finite_pt(pt: Tuple[float, float, float]) -> bool:
+    return math.isfinite(pt[0]) and math.isfinite(pt[1]) and math.isfinite(pt[2])
+
+
+def _sanitize_geometry_finite(
+    vertices: List[Tuple[float, float, float]],
+    triangles: List[Tuple[int, int, int]],
+) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]:
+    """过滤含 NaN/Inf 的顶点并同步剔除引用它们的三角形，避免异常坐标破坏包围盒与 3D 渲染。"""
+    if all(_is_finite_pt(v) for v in vertices):
+        return vertices, triangles
+
+    remap: Dict[int, int] = {}
+    clean_verts: List[Tuple[float, float, float]] = []
+    for idx, v in enumerate(vertices):
+        if _is_finite_pt(v):
+            remap[idx] = len(clean_verts)
+            clean_verts.append(v)
+
+    clean_tris: List[Tuple[int, int, int]] = []
+    for i0, i1, i2 in triangles:
+        if i0 in remap and i1 in remap and i2 in remap:
+            clean_tris.append((remap[i0], remap[i1], remap[i2]))
+    return clean_verts, clean_tris
+
+
+def _resync_next_mesh_offset(chunk: bytes, start_off: int) -> Optional[int]:
+    """当单个异常网格无法匹配步长时，向后扫描合法的下一条网格头 (name, flags, mat, num_pos) 以便恢复后续网格解析。"""
+    limit = len(chunk) - 16
+    pos = max(4, start_off)
+    while pos < limit:
+        res_name = _read_len_str(chunk, pos)
+        if res_name is not None:
+            name, after_name = res_name
+            if _VALID_RES_NAME_RE.match(name) and after_name + 8 <= len(chunk):
+                res_mat = _read_len_str(chunk, after_name + 4)
+                if res_mat is not None:
+                    mat, after_mat = res_mat
+                    if (not mat or _VALID_RES_NAME_RE.match(mat)) and after_mat + 4 <= len(chunk):
+                        (npos,) = struct.unpack_from("<i", chunk, after_mat)
+                        if 0 < npos <= 200_000 and after_mat + 4 + npos * 12 <= len(chunk):
+                            return pos
+        pos += 1
+    return None
+
+
 @dataclass
 class BrfGeometry:
     """轻量级 BRF 静态网格 / 碰撞体几何数据（用于 3D 灰模与碰撞体预览）"""
@@ -261,7 +307,11 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
                     matched_stride = stride
                     break
         if matched_stride is None:
-            break
+            next_mesh = _resync_next_mesh_offset(chunk, off + 4)
+            if next_mesh is None:
+                break
+            off = next_mesh
+            continue
 
         for vi in range(num_verts):
             (p_idx,) = struct.unpack_from("<i", chunk, off + vi * matched_stride)
@@ -282,8 +332,9 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
                 if 0 <= p0 < len(positions) and 0 <= p1 < len(positions) and 0 <= p2 < len(positions):
                     tris.append((p0, p1, p2))
 
-        if positions and tris:
-            g = BrfGeometry(name=mesh_name, kind="mesh", vertices=positions, triangles=tris)
+        clean_pos, clean_tris = _sanitize_geometry_finite(positions, tris)
+        if clean_pos and clean_tris:
+            g = BrfGeometry(name=mesh_name, kind="mesh", vertices=clean_pos, triangles=clean_tris)
             g.compute_bbox()
             geoms[mesh_name] = g
 
@@ -383,9 +434,10 @@ def _parse_body_section_geometries(chunk: bytes) -> Dict[str, BrfGeometry]:
                     break
                 rad, cx, cy, cz, _flags = struct.unpack_from("<4fi", chunk, off)
                 off += 20
-                sv, st = _make_octahedron(cx, cy, cz, rad, len(verts))
-                verts.extend(sv)
-                tris.extend(st)
+                if math.isfinite(rad) and _is_finite_pt((cx, cy, cz)):
+                    sv, st = _make_octahedron(cx, cy, cz, rad, len(verts))
+                    verts.extend(sv)
+                    tris.extend(st)
 
             elif cur_type == "capsule":
                 if off + 32 > len(chunk):
@@ -393,11 +445,12 @@ def _parse_body_section_geometries(chunk: bytes) -> Dict[str, BrfGeometry]:
                     break
                 rad, x1, y1, z1, x2, y2, z2, _flags = struct.unpack_from("<7fi", chunk, off)
                 off += 32
-                mx, my, mz = (x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5
-                half_len = max(rad, math.dist((x1, y1, z1), (x2, y2, z2)) * 0.5)
-                sv, st = _make_octahedron(mx, my, mz, max(rad, half_len * 0.5), len(verts))
-                verts.extend(sv)
-                tris.extend(st)
+                if math.isfinite(rad) and _is_finite_pt((x1, y1, z1)) and _is_finite_pt((x2, y2, z2)):
+                    mx, my, mz = (x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5
+                    half_len = max(rad, math.dist((x1, y1, z1), (x2, y2, z2)) * 0.5)
+                    sv, st = _make_octahedron(mx, my, mz, max(rad, half_len * 0.5), len(verts))
+                    verts.extend(sv)
+                    tris.extend(st)
 
             elif cur_type == "face":
                 if off + 4 > len(chunk):
@@ -422,8 +475,9 @@ def _parse_body_section_geometries(chunk: bytes) -> Dict[str, BrfGeometry]:
 
         if not ok:
             break
-        if verts and tris:
-            g = BrfGeometry(name=body_name, kind="body", vertices=verts, triangles=tris)
+        clean_verts, clean_tris = _sanitize_geometry_finite(verts, tris)
+        if clean_verts and clean_tris:
+            g = BrfGeometry(name=body_name, kind="body", vertices=clean_verts, triangles=clean_tris)
             g.compute_bbox()
             geoms[body_name] = g
 

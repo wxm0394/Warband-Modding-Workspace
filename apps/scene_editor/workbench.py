@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGraphicsItem,
     QGraphicsPolygonItem,
@@ -51,6 +52,9 @@ from core.scene_editor.brf_indexer import (
 from core.validation.scene_validator import SceneValidator
 from core.scene_editor.brf_geometry import BrfGeometry, collect_required_brf_files, load_brf_geometries
 from core.scene_editor.scene_3d_data import build_scene_3d_snapshot
+from core.scene_editor.terrain_code import describe_terrain_code, parse_terrain_code
+from core.scene_editor.sco_heal import heal_sco_document, inspect_sco_health
+from core.scene_editor.sco_reindex import migrate_scene_between_mods
 from apps.scene_editor.viewport_3d import create_scene_3d_viewport
 from core.backup_diff.transaction import ConcurrencyConflictError
 
@@ -219,6 +223,14 @@ class SceneEditorWorkbench(QWidget):
         self.btn_audit.clicked.connect(self.run_scene_audit)
         top.addWidget(self.btn_audit)
 
+        self.btn_heal_sco = QPushButton("🩺 SCO 体检/修复")
+        self.btn_heal_sco.clicked.connect(self.run_sco_heal_dialog)
+        top.addWidget(self.btn_heal_sco)
+
+        self.btn_migrate_sco = QPushButton("🔀 跨 Mod 迁移")
+        self.btn_migrate_sco.clicked.connect(self.open_migration_dialog)
+        top.addWidget(self.btn_migrate_sco)
+
         self.btn_save = QPushButton("💾 事务保存 .sco")
         self.btn_save.setStyleSheet("background-color: #2e7d32; color: white; font-weight: bold; padding: 6px 14px;")
         self.btn_save.clicked.connect(self.save_current_sco)
@@ -351,6 +363,18 @@ class SceneEditorWorkbench(QWidget):
         ops_lay.addWidget(btn_delete)
         right_lay.addWidget(grp_ops)
 
+        # 地形码解析与 A+B 叠加开关
+        grp_terrain = QGroupBox("地形码解析与 A+B 叠加")
+        terrain_lay = QVBoxLayout(grp_terrain)
+        self.lbl_terrain_summary = QLabel("未载入地形码")
+        self.lbl_terrain_summary.setWordWrap(True)
+        terrain_lay.addWidget(self.lbl_terrain_summary)
+        self.cb_apply_base_terrain = QCheckBox("3D 视口叠加地形码基础层 (A+B)")
+        self.cb_apply_base_terrain.setChecked(True)
+        self.cb_apply_base_terrain.stateChanged.connect(self._sync_3d_viewport)
+        terrain_lay.addWidget(self.cb_apply_base_terrain)
+        right_lay.addWidget(grp_terrain)
+
         # BRF 资源摘要
         grp_brf = QGroupBox("Mod BRF 资源索引摘要")
         brf_lay = QVBoxLayout(grp_brf)
@@ -452,9 +476,19 @@ class SceneEditorWorkbench(QWidget):
         self.flagged_indices.clear()
 
         self._update_status_label()
+        self._update_terrain_code_summary()
         self.refresh_object_list()
         self.redraw_canvas()
         self.fit_canvas_view()
+
+    def _update_terrain_code_summary(self):
+        rec = self.scene_records.get(self.current_scene_id or "")
+        code = rec.terrain_code if rec else ""
+        try:
+            info = parse_terrain_code(code)
+            self.lbl_terrain_summary.setText(describe_terrain_code(info))
+        except ValueError as exc:
+            self.lbl_terrain_summary.setText(f"地形码解析失败: {exc}")
 
     def _update_status_label(self):
         if not self.current_sco or not self.current_scene_id:
@@ -783,9 +817,170 @@ class SceneEditorWorkbench(QWidget):
             brf_meshes=self.brf_meshes,
             brf_bodies=self.brf_bodies,
             flagged_indices=self.flagged_indices,
+            terrain_code=rec.terrain_code if rec else None,
+            apply_base_terrain=self.cb_apply_base_terrain.isChecked(),
         )
         self.viewport_3d.set_snapshot(snap)
         self.viewport_3d.set_selected_index(self.current_obj_index)
+
+    def run_sco_heal_dialog(self):
+        """扫描当前 .sco 对象与 AI-Mesh 拓扑异常，支持一键修复并标记脏状态。"""
+        if not self.current_sco:
+            QMessageBox.information(self, "提示", "请先选择一个 .sco 场景文件。")
+            return
+
+        health = inspect_sco_health(self.current_sco)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("SCO 体检与一键修复 (Heal)")
+        dlg.resize(760, 480)
+        lay = QVBoxLayout(dlg)
+
+        lbl = QLabel(health.summary())
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+
+        txt = QTextEdit()
+        txt.setReadOnly(True)
+        lines = [f"[物件/{i.kind}] {i.message}" for i in health.object_issues]
+        lines += [f"[AI-Mesh/{i.kind}] {i.message}" for i in health.ai_issues]
+        txt.setPlainText("\n".join(lines) if lines else "当前场景未检测到任何数值或拓扑异常。")
+        lay.addWidget(txt)
+
+        btn_row = QHBoxLayout()
+        btn_heal = QPushButton("🛠️ 一键修复")
+        btn_heal.setEnabled(not health.is_healthy)
+
+        def _do_heal():
+            if not self.current_sco:
+                return
+            healed_doc, heal_report = heal_sco_document(self.current_sco)
+            self.current_sco = healed_doc
+            self.dirty = True
+            self._update_status_label()
+            self.refresh_object_list()
+            self.redraw_canvas()
+            lbl.setText(heal_report.summary())
+            txt.append(f"\n---\n{heal_report.summary()}")
+            btn_heal.setEnabled(False)
+
+        btn_heal.clicked.connect(_do_heal)
+        btn_row.addWidget(btn_heal)
+
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+        dlg.exec_()
+
+    def open_migration_dialog(self):
+        """跨 Mod 场景迁移 / Reindex 向导：支持先 dry-run 预演，确认后再执行迁移。"""
+        if not self.ctx or not self.current_sco_path:
+            QMessageBox.information(self, "提示", "请先载入目标 Mod 并选择一个目标 .sco 场景。")
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"跨 Mod 场景迁移 / Reindex -> {self.current_sco_path.name}")
+        dlg.resize(780, 540)
+        lay = QVBoxLayout(dlg)
+
+        form = QFormLayout()
+        src_sco_row = QHBoxLayout()
+        txt_src_sco = QLineEdit()
+        txt_src_sco.setPlaceholderText("选择外部源 .sco 文件路径...")
+        btn_browse_sco = QPushButton("浏览...")
+
+        def _pick_sco():
+            path, _ = QFileDialog.getOpenFileName(dlg, "选择源 .sco 场景", str(self.ctx.module_path), "SCO Files (*.sco)")
+            if path:
+                txt_src_sco.setText(path)
+
+        btn_browse_sco.clicked.connect(_pick_sco)
+        src_sco_row.addWidget(txt_src_sco, 1)
+        src_sco_row.addWidget(btn_browse_sco)
+        form.addRow("源 .sco 文件:", src_sco_row)
+
+        src_mod_row = QHBoxLayout()
+        txt_src_mod = QLineEdit()
+        txt_src_mod.setPlaceholderText("可选：源 Mod 目录（v1 .sco 按旧 ID 反查名称时使用）")
+        btn_browse_mod = QPushButton("浏览...")
+
+        def _pick_mod():
+            path = QFileDialog.getExistingDirectory(dlg, "选择源 Mod 目录", str(self.ctx.module_path.parent))
+            if path:
+                txt_src_mod.setText(path)
+
+        btn_browse_mod.clicked.connect(_pick_mod)
+        src_mod_row.addWidget(txt_src_mod, 1)
+        src_mod_row.addWidget(btn_browse_mod)
+        form.addRow("源 Mod 目录:", src_mod_row)
+        lay.addLayout(form)
+
+        cb_keep_mat = QCheckBox("保留当前场景地形材质涂抹层 (merge_terrain_keep_material)")
+        cb_keep_mat.setChecked(False)
+        lay.addWidget(cb_keep_mat)
+
+        cb_heal = QCheckBox("迁移后自动体检修复 (Heal)")
+        cb_heal.setChecked(True)
+        lay.addWidget(cb_heal)
+
+        cb_drop_unres = QCheckBox("丢弃目标 Mod 中不存在的未解析资产")
+        cb_drop_unres.setChecked(False)
+        lay.addWidget(cb_drop_unres)
+
+        txt_report = QTextEdit()
+        txt_report.setReadOnly(True)
+        txt_report.setPlaceholderText("点击「预演 (Dry-Run)」查看重映射统计与未解析资产清单...")
+        lay.addWidget(txt_report)
+
+        btn_row = QHBoxLayout()
+        btn_dry = QPushButton("🔍 预演 (Dry-Run)")
+        btn_exec = QPushButton("✅ 确认执行迁移")
+        btn_close = QPushButton("关闭")
+
+        def _run_migration(dry_run: bool):
+            src_str = txt_src_sco.text().strip()
+            if not src_str or not Path(src_str).exists():
+                QMessageBox.warning(dlg, "路径无效", "请先选择有效的外部源 .sco 文件。")
+                return
+            src_mod_str = txt_src_mod.text().strip()
+            src_mod_path = Path(src_mod_str) if src_mod_str else None
+            try:
+                rep = migrate_scene_between_mods(
+                    Path(src_str),
+                    self.current_sco_path,
+                    self.ctx.module_path,
+                    source_mod_dir=src_mod_path,
+                    keep_dst_materials=cb_keep_mat.isChecked(),
+                    heal=cb_heal.isChecked(),
+                    dry_run=dry_run,
+                    backup_dir=self.ctx.backup_dir,
+                    drop_unresolved=cb_drop_unres.isChecked(),
+                )
+            except Exception as exc:
+                QMessageBox.critical(dlg, "迁移失败", str(exc))
+                return
+
+            lines = [rep.summary()]
+            if rep.reindex_report.unresolved:
+                lines.append("\n未解析资产清单:")
+                for u in rep.reindex_report.unresolved[:50]:
+                    lines.append(f"  - #{u.obj_index} [{u.type_name}] id={u.old_sub_kind_no} name={u.lookup_name!r}: {u.reason}")
+                if len(rep.reindex_report.unresolved) > 50:
+                    lines.append(f"  ... 共 {len(rep.reindex_report.unresolved)} 条")
+            txt_report.setPlainText("\n".join(lines))
+
+            if not dry_run:
+                self.on_scene_selected(self.cb_scene.currentIndex())
+                QMessageBox.information(dlg, "迁移完成", f"已完成跨 Mod 场景迁移并重载 {self.current_sco_path.name}。")
+
+        btn_dry.clicked.connect(lambda: _run_migration(True))
+        btn_exec.clicked.connect(lambda: _run_migration(False))
+        btn_close.clicked.connect(dlg.accept)
+        btn_row.addWidget(btn_dry)
+        btn_row.addWidget(btn_exec)
+        btn_row.addWidget(btn_close)
+        lay.addLayout(btn_row)
+        dlg.exec_()
 
     def focus_selected_in_3d(self):
         if self.current_sco is None or self.current_obj_index is None:

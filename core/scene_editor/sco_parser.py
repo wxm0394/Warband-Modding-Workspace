@@ -1,7 +1,10 @@
+import copy
+import json
 import math
 import os
 import shutil
 import struct
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +12,7 @@ from typing import List, Optional, Tuple
 from core.backup_diff.transaction import ConcurrencyConflictError
 
 SCO_MAGIC = -1234567
+SCO_MAX_VERSION = 10
 
 META_TYPE_NAMES = {
     0: "scene_prop",
@@ -38,6 +42,14 @@ class ScoMissionObject:
     @property
     def type_name(self) -> str:
         return META_TYPE_NAMES.get(self.meta_type, f"type_{self.meta_type}")
+
+    @property
+    def meta_id(self) -> str:
+        return self.id_str
+
+    @meta_id.setter
+    def meta_id(self, value: str):
+        self.id_str = value
 
     @property
     def x(self) -> float:
@@ -232,7 +244,7 @@ def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
                 off += 4
                 if 0 <= num_faces <= 200_000:
                     faces: List[List[int]] = []
-                    for _ in range(num_faces):
+                    for face_idx in range(num_faces):
                         if off + 4 > len(payload):
                             break
                         (vcount,) = struct.unpack_from("<i", payload, off)
@@ -241,12 +253,28 @@ def _parse_ai_mesh_payload(payload: bytes) -> ScoAiMesh:
                             break
                         f_verts = list(struct.unpack_from(f"<{vcount}i", payload, off))
                         off += vcount * 4
-                        # 标准战团面后附带邻接面(vcount*4) + flags(4) + 16 字节保留（若空间够则跳过）
                         faces.append(f_verts)
-                        # 检查下一条是否还带有邻接面（简易判断：若剩余足够且下一 int 不是 3/4）
-                        if off + vcount * 4 <= len(payload):
-                            peek_next = struct.unpack_from("<i", payload, off)[0]
-                            if peek_next not in (3, 4):
+                        # 标准战团面后可能附带邻接面(vcount*4)：结合剩余面数与落点合法性判断，减少误判
+                        if face_idx + 1 < num_faces and off + vcount * 4 + 4 <= len(payload):
+                            cand_no_adj = struct.unpack_from("<i", payload, off)[0]
+                            cand_with_adj = struct.unpack_from("<i", payload, off + vcount * 4)[0]
+                            no_adj_ok = cand_no_adj in (3, 4) and (
+                                off + 4 + cand_no_adj * 4 <= len(payload)
+                                and all(
+                                    0 <= vi < num_verts
+                                    for vi in struct.unpack_from(f"<{cand_no_adj}i", payload, off + 4)
+                                )
+                            )
+                            with_adj_ok = cand_with_adj in (3, 4) and (
+                                off + vcount * 4 + 4 + cand_with_adj * 4 <= len(payload)
+                                and all(
+                                    0 <= vi < num_verts
+                                    for vi in struct.unpack_from(
+                                        f"<{cand_with_adj}i", payload, off + vcount * 4 + 4
+                                    )
+                                )
+                            )
+                            if not no_adj_ok and with_adj_ok:
                                 off += vcount * 4
                     mesh.faces = faces
     except struct.error:
@@ -312,6 +340,8 @@ def parse_sco_bytes(data: bytes) -> ScoFile:
             raise ValueError("无效的 .sco 文件：头部截断")
         sco.version, num_objects = struct.unpack_from("<2i", data, off)
         off += 8
+        if sco.version < 0 or sco.version > SCO_MAX_VERSION:
+            raise ValueError(f"无效的 .sco 版本号: {sco.version}（支持范围 0..{SCO_MAX_VERSION}）")
     else:
         sco.has_magic = False
         sco.version = 0
@@ -448,13 +478,15 @@ def load_sco_file(file_path: Path) -> ScoFile:
     return parse_sco_bytes(file_path.read_bytes())
 
 
-def save_sco_file(
+def _atomic_write_sco_bytes(
     file_path: Path,
-    sco: ScoFile,
-    backup_dir: Path,
+    payload: bytes,
+    backup_dir: Optional[Path],
     original_mtime: Optional[float] = None,
+    description: str = "保存 .sco 场景文件",
 ) -> Optional[Path]:
-    """带并发冲突保护、微秒级原始字节备份与原子替换的 .sco 写入函数。"""
+    """统一二进制原子写入：并发 mtime 校验 + 微秒/nonce 备份 + flush/fsync + 异常清理 + changelog.jsonl。"""
+    file_path = Path(file_path)
     if original_mtime is not None and file_path.exists():
         current_mtime = file_path.stat().st_mtime
         if abs(current_mtime - original_mtime) > 1e-4:
@@ -462,16 +494,256 @@ def save_sco_file(
                 f"文件 {file_path.name} 已被外部修改，为防止覆盖冲突已中止保存，请重新载入场景。"
             )
 
-    backup_created: Optional[Path] = None
-    if file_path.exists():
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        backup_created = backup_dir / f"{file_path.name}.{ts}.bak"
-        shutil.copy2(file_path, backup_created)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    nonce = uuid.uuid4().hex[:6]
 
-    payload = serialize_sco_bytes(sco)
+    backup_created: Optional[Path] = None
+    bdir_resolved: Optional[Path] = None
+    if backup_dir is not None:
+        bdir_resolved = Path(backup_dir).resolve()
+        if file_path.exists():
+            bdir_resolved.mkdir(parents=True, exist_ok=True)
+            backup_created = bdir_resolved / f"{file_path.name}.{ts}_{nonce}.bak"
+            shutil.copy2(file_path, backup_created)
+
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-    tmp_path.write_bytes(payload)
-    os.replace(tmp_path, file_path)
+    tmp_path = file_path.with_name(f".{file_path.name}.{ts}_{nonce}.tmp")
+    try:
+        with open(tmp_path, "wb") as tf:
+            tf.write(payload)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_path, file_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+    if bdir_resolved is not None:
+        bdir_resolved.mkdir(parents=True, exist_ok=True)
+        log_file = bdir_resolved / "changelog.jsonl"
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "file": str(file_path.resolve()),
+            "description": description,
+            "backup": str(backup_created) if backup_created else None,
+        }
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
     return backup_created
+
+
+def save_sco_file(
+    file_path: Path,
+    sco: ScoFile,
+    backup_dir: Path,
+    original_mtime: Optional[float] = None,
+) -> Optional[Path]:
+    """带并发冲突保护、唯一临时文件、fsync、原始字节备份与 changelog 记录的原子 .sco 写入函数。"""
+    payload = serialize_sco_bytes(sco)
+    return _atomic_write_sco_bytes(
+        file_path=file_path,
+        payload=payload,
+        backup_dir=backup_dir,
+        original_mtime=original_mtime,
+        description=f"保存场景 {Path(file_path).name}",
+    )
+
+
+# 兼容别名
+ScoDocument = ScoFile
+
+
+def serialize_ai_mesh_bytes(ai_mesh: ScoAiMesh) -> bytes:
+    """将 ScoAiMesh 顶点与面重新序列化为紧凑合法的 Warband AI-Mesh 二进制载荷。"""
+    chunks: List[bytes] = [struct.pack("<i", len(ai_mesh.vertices))]
+    for vx, vy, vz in ai_mesh.vertices:
+        chunks.append(struct.pack("<3f", float(vx), float(vy), float(vz)))
+    chunks.append(struct.pack("<i", 0))  # 0 explicit edges
+    chunks.append(struct.pack("<i", len(ai_mesh.faces)))
+    for face in ai_mesh.faces:
+        vcount = len(face)
+        if 3 <= vcount <= 4:
+            chunks.append(struct.pack(f"<{1 + vcount}i", vcount, *[int(vi) for vi in face]))
+    return b"".join(chunks)
+
+
+@dataclass
+class _GroundPaintLayer:
+    layer_no: int
+    name: str
+    values: List[float]
+
+
+def _parse_ground_paint_block(payload: bytes) -> Optional[Tuple[int, int, int, List[_GroundPaintLayer], bytes]]:
+    """解析 Ground Paint 块的所有图层（保留 magic、尺寸、全部图层与尾字节）。"""
+    if len(payload) < 16:
+        return None
+    try:
+        off = 0
+        magic, size_x, size_y, num_layers = struct.unpack_from("<4i", payload, off)
+        off += 16
+        if size_x < 2 or size_y < 2 or size_x > 1024 or size_y > 1024 or num_layers < 0 or num_layers > 64:
+            return None
+        cell_count = size_x * size_y
+        layers: List[_GroundPaintLayer] = []
+        for _ in range(num_layers):
+            if off + 8 > len(payload):
+                return None
+            layer_no, name_len = struct.unpack_from("<2i", payload, off)
+            off += 8
+            if name_len < 0 or name_len > 256 or off + name_len > len(payload):
+                return None
+            name = payload[off : off + name_len].decode("ascii", errors="ignore")
+            off += name_len
+            byte_len = cell_count * 4
+            if off + byte_len > len(payload):
+                return None
+            values = list(struct.unpack_from(f"<{cell_count}f", payload, off))
+            off += byte_len
+            layers.append(_GroundPaintLayer(layer_no=layer_no, name=name, values=values))
+        tail = payload[off:]
+        return magic, size_x, size_y, layers, tail
+    except struct.error:
+        return None
+
+
+def _serialize_ground_paint_block(
+    magic: int,
+    size_x: int,
+    size_y: int,
+    layers: List[_GroundPaintLayer],
+    tail: bytes = b"",
+) -> bytes:
+    chunks: List[bytes] = [struct.pack("<4i", magic, size_x, size_y, len(layers))]
+    for layer in layers:
+        name_bytes = layer.name.encode("ascii", errors="ignore")
+        chunks.append(struct.pack("<2i", layer.layer_no, len(name_bytes)))
+        chunks.append(name_bytes)
+        chunks.append(struct.pack(f"<{len(layer.values)}f", *layer.values))
+    if tail:
+        chunks.append(tail)
+    return b"".join(chunks)
+
+
+def save_sco_keep_rest(
+    sco_doc: ScoFile,
+    target_path: Path,
+    *,
+    override_ai_blob: Optional[bytes] = None,
+    override_terrain_blob: Optional[bytes] = None,
+    backup_dir: Optional[Path] = None,
+    original_mtime: Optional[float] = None,
+) -> Optional[Path]:
+    """
+    无损局部写回 .sco：支持单独替换 AI-Mesh 或 Ground Paint 二进制块，
+    其余原始字节块与 trailing_bytes 原样透传。
+    采用带时间戳与随机 nonce 的 fsync 原子写回 + mtime 并发冲突检测 + changelog 记录。
+    """
+    work_doc = copy.copy(sco_doc)
+    if override_ai_blob is not None:
+        work_doc.ai_mesh = _parse_ai_mesh_payload(override_ai_blob)
+    if override_terrain_blob is not None:
+        work_doc.raw_ground_paint_bytes = override_terrain_blob
+        work_doc.elevation = _parse_ground_elevation_payload(override_terrain_blob)
+
+    payload = serialize_sco_bytes(work_doc)
+    return _atomic_write_sco_bytes(
+        file_path=target_path,
+        payload=payload,
+        backup_dir=backup_dir,
+        original_mtime=original_mtime,
+        description=f"局部保留写回场景 {Path(target_path).name}",
+    )
+
+
+def merge_terrain_keep_material(
+    dst_doc: ScoFile,
+    src_doc: ScoFile,
+    *,
+    allow_resample: bool = False,
+) -> Tuple[ScoFile, str]:
+    """
+    将 src_doc 的高程层（ground_elevation）覆盖到 dst_doc 上，
+    同时完整保留 dst_doc 的全部地面材质涂抹层（ground_paint layers）。
+    返回 (新 ScoFile 副本, 诊断说明)。
+    """
+    src_parsed = _parse_ground_paint_block(src_doc.raw_ground_paint_bytes)
+    src_elev_values: Optional[List[float]] = None
+    src_sx = 0
+    src_sy = 0
+
+    if src_parsed is not None:
+        _smagic, src_sx, src_sy, src_layers, _stail = src_parsed
+        for lyr in src_layers:
+            if lyr.layer_no == -1 or lyr.name == "ground_elevation":
+                src_elev_values = list(lyr.values)
+                break
+
+    if src_elev_values is None:
+        if src_doc.elevation.is_valid():
+            src_sx = src_doc.elevation.size_x
+            src_sy = src_doc.elevation.size_y
+            src_elev_values = list(src_doc.elevation.heights)
+        else:
+            raise ValueError("源 .sco 不包含有效的地形高程层 (ground_elevation)，无法合并。")
+
+    out_doc = copy.deepcopy(dst_doc)
+    dst_parsed = _parse_ground_paint_block(dst_doc.raw_ground_paint_bytes)
+
+    if dst_parsed is None:
+        # 目标没有地面材质块，直接用源高程新建单层 ground_paint
+        new_layer = _GroundPaintLayer(layer_no=-1, name="ground_elevation", values=list(src_elev_values))
+        new_gp = _serialize_ground_paint_block(-123456, src_sx, src_sy, [new_layer])
+        out_doc.raw_ground_paint_bytes = new_gp
+        out_doc.elevation = _parse_ground_elevation_payload(new_gp)
+        return out_doc, f"目标无原有地面材质层，已直接写入源高程 ({src_sx}x{src_sy})"
+
+    d_magic, dst_sx, dst_sy, dst_layers, d_tail = dst_parsed
+
+    if (dst_sx, dst_sy) != (src_sx, src_sy):
+        if not allow_resample:
+            raise ValueError(
+                f"地形高程网格尺寸不一致：目标 {dst_sx}x{dst_sy} != 源 {src_sx}x{src_sy}。"
+                "请确保两场景网格尺寸一致，或显式开启 allow_resample=True 进行双线性重采样。"
+            )
+        src_grid = ScoGroundElevation(size_x=src_sx, size_y=src_sy, heights=src_elev_values)
+        resampled: List[float] = []
+        src_bounds = (0.0, 0.0, float(src_sx - 1), float(src_sy - 1))
+        for iy in range(dst_sy):
+            vy = (iy / float(dst_sy - 1)) * float(src_sy - 1)
+            for ix in range(dst_sx):
+                vx = (ix / float(dst_sx - 1)) * float(src_sx - 1)
+                z = src_grid.get_ground_z(vx, vy, bounds=src_bounds)
+                resampled.append(float(z if z is not None else 0.0))
+        final_elev = resampled
+        note = (
+            f"已将源高程由 {src_sx}x{src_sy} 双线性重采样至 {dst_sx}x{dst_sy} 并覆盖，"
+            f"完整保留目标 {sum(1 for l in dst_layers if l.layer_no != -1 and l.name != 'ground_elevation')} 个材质层"
+        )
+    else:
+        final_elev = list(src_elev_values)
+        note = (
+            f"高程网格精确匹配 ({dst_sx}x{dst_sy})，已替换高程层并保留目标 "
+            f"{sum(1 for l in dst_layers if l.layer_no != -1 and l.name != 'ground_elevation')} 个材质层"
+        )
+
+    replaced = False
+    new_layers: List[_GroundPaintLayer] = []
+    for lyr in dst_layers:
+        if lyr.layer_no == -1 or lyr.name == "ground_elevation":
+            new_layers.append(_GroundPaintLayer(layer_no=lyr.layer_no, name=lyr.name, values=final_elev))
+            replaced = True
+        else:
+            new_layers.append(lyr)
+    if not replaced:
+        new_layers.append(_GroundPaintLayer(layer_no=-1, name="ground_elevation", values=final_elev))
+
+    new_gp = _serialize_ground_paint_block(d_magic, dst_sx, dst_sy, new_layers, d_tail)
+    out_doc.raw_ground_paint_bytes = new_gp
+    out_doc.elevation = _parse_ground_elevation_payload(new_gp)
+    return out_doc, note
