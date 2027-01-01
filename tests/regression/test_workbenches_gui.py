@@ -65,21 +65,23 @@ class TestWorkbenchesGui(unittest.TestCase):
         troops = [
             Troop(
                 id="trp_recruit",
-                name="Swadian Recruit",
-                plural_name="Swadian Recruits",
-                faction="fac_kingdom_1",
+                name_singular="Swadian Recruit",
+                name_plural="Swadian Recruits",
+                equipment=[],
+                faction_id="fac_kingdom_1",
                 level=4,
-                upgrade1_id="trp_militia",
+                upgrade_troop_1="trp_militia",
             ),
             Troop(
                 id="trp_militia",
-                name="Swadian Militia",
-                plural_name="Swadian Militia",
-                faction="fac_kingdom_1",
+                name_singular="Swadian Militia",
+                name_plural="Swadian Militia",
+                equipment=[],
+                faction_id="fac_kingdom_1",
                 level=9,
             ),
         ]
-        decls = [TroopUpgradeDecl(source_id="trp_recruit", target1_id="trp_militia")]
+        decls = [TroopUpgradeDecl(base_id="trp_recruit", target1_id="trp_militia")]
 
         view = TroopTreeView()
         view.set_data(troops, upgrade_decls=decls)
@@ -104,7 +106,7 @@ class TestWorkbenchesGui(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            ctx = ProjectContext.detect(mod_dir)
+            ctx = ProjectContext.auto_detect(mod_dir, source_dir=src_dir)
             wb = ItemStatsWorkbench(ctx=ctx)
             self.assertEqual(wb.table.rowCount(), 1)
             wb.table.selectRow(0)
@@ -167,7 +169,7 @@ class TestWorkbenchesGui(unittest.TestCase):
             )
             (mod_dir / "SceneObj" / "scn_test_arena.sco").write_bytes(serialize_sco_bytes(sco))
 
-            ctx = ProjectContext.detect(mod_dir)
+            ctx = ProjectContext.auto_detect(mod_dir)
             wb = SceneEditorWorkbench(ctx=ctx)
 
             # 1. Lazy BRF check: unused_heavy.brf must NOT be eagerly loaded
