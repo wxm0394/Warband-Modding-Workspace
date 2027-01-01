@@ -96,6 +96,7 @@ class TestWorkbenchesGui(unittest.TestCase):
             src_dir = mod_dir / "Module_system"
             src_dir.mkdir(parents=True)
             (mod_dir / "module.ini").write_text("module_name = TestMod\n", encoding="utf-8")
+            (src_dir / "module_troops.py").write_text("troops = []\n", encoding="utf-8")
             (src_dir / "module_items.py").write_text(
                 'items = [\n'
                 '  ["bastard_sword", "Bastard Sword", [("bastard_sword_a", 0)], '
