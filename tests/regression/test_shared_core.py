@@ -769,24 +769,28 @@ items = [
             serialize_sco_bytes,
         )
 
-        # 构造含 4 顶点 1 四边形面的 AI-Mesh 二进制载荷
-        verts = [(0.0, 0.0, 1.0), (10.0, 0.0, 1.0), (10.0, 10.0, 2.0), (0.0, 10.0, 2.0)]
-        ai_chunks = [struct.pack("<i", len(verts))]
-        for v in verts:
-            ai_chunks.append(struct.pack("<3f", *v))
-        ai_chunks.append(struct.pack("<i", 0))  # 0 edges
-        ai_chunks.append(struct.pack("<i", 1))  # 1 quad face
-        ai_chunks.append(struct.pack("<5i", 4, 0, 1, 2, 3))
-        ai_raw = b"".join(ai_chunks)
+        from core.scene_editor.sco_parser import (
+            GROUND_PAINT_ELEVATION_MAGIC,
+            GROUND_PAINT_MAGIC,
+            SCO_MAGIC,
+            serialize_ai_mesh_bytes,
+        )
 
-        # 构造 2x2 ground_elevation 高度图 (z: (0,0)=0, (1,0)=2, (0,1)=4, (1,1)=6) -> 中心(5,5) 高度应为 3.0
+        # 构造真实战团格式的 4 顶点 1 四边形面 AI-Mesh 二进制载荷（含半边表与 has_more）
+        verts = [(0.0, 0.0, 1.0), (10.0, 0.0, 1.0), (10.0, 10.0, 2.0), (0.0, 10.0, 2.0)]
+        ai_raw = serialize_ai_mesh_bytes(ScoAiMesh(vertices=verts, faces=[[0, 1, 2, 3]]))
+
+        # 构造真实战团格式 2x2 ground_elevation 高度图 (z: (0,0)=0, (1,0)=2, (0,1)=4, (1,1)=6) -> 中心(5,5) 高度应为 3.0
         layer_name = b"ground_elevation"
-        gp_raw = (
-            struct.pack("<4i", -123456, 2, 2, 1)
-            + struct.pack("<2i", -1, len(layer_name))
+        gp_body = (
+            struct.pack("<3I", 1, 2, 2)
+            + struct.pack("<iI", GROUND_PAINT_ELEVATION_MAGIC, len(layer_name))
             + layer_name
+            + struct.pack("<I", 1)  # enabled=1
+            + struct.pack("<2I", 0, 4)  # rle=0, elem_count=4
             + struct.pack("<4f", 0.0, 2.0, 4.0, 6.0)
         )
+        gp_raw = struct.pack("<iI", GROUND_PAINT_MAGIC, len(gp_body)) + gp_body
 
         prop = ScoMissionObject(
             meta_type=0,
@@ -809,7 +813,10 @@ items = [
         )
 
         raw = serialize_sco_bytes(sco)
+        self.assertEqual(struct.unpack_from("<i", raw, 0)[0], SCO_MAGIC)
+        self.assertEqual(SCO_MAGIC, -717)
         parsed = parse_sco_bytes(raw)
+        self.assertEqual(serialize_sco_bytes(parsed), raw)
         self.assertEqual(parsed.version, 4)
         self.assertEqual(len(parsed.objects), 2)
         self.assertEqual(parsed.objects[0].id_str, "spr_castle_tower")

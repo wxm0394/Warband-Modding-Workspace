@@ -48,31 +48,34 @@ def _make_gp_bytes(
     elev_heights,
     material_layers=None,
 ) -> bytes:
-    """构造包含地面材质涂抹层与 ground_elevation 层的二进制 Ground Paint 块。"""
+    """构造真实战团格式的 Ground Paint 块（0xFF4AD1A6 + section_size + RLE 材质层与 -7793 高程层）。"""
+    from core.scene_editor.sco_parser import GROUND_PAINT_ELEVATION_MAGIC, GROUND_PAINT_MAGIC
+
     layers = []
     if material_layers:
         for lyr_no, name, vals in material_layers:
-            layers.append((lyr_no, name, vals))
-    layers.append((-1, "ground_elevation", elev_heights))
+            byte_vals = [max(0, min(255, int(round(v * 255)) if isinstance(v, float) and v <= 1.0 else int(v))) for v in vals]
+            layers.append((lyr_no, name, "u8", byte_vals))
+    layers.append((GROUND_PAINT_ELEVATION_MAGIC, "ground_elevation", "f32", list(elev_heights)))
 
-    chunks = [struct.pack("<4i", -123456, size_x, size_y, len(layers))]
-    for lyr_no, name, vals in layers:
+    body_chunks = [struct.pack("<3I", len(layers), size_x, size_y)]
+    for lyr_no, name, kind, vals in layers:
         nb = name.encode("ascii")
-        chunks.append(struct.pack("<2i", lyr_no, len(nb)))
-        chunks.append(nb)
-        chunks.append(struct.pack(f"<{len(vals)}f", *vals))
-    return b"".join(chunks)
+        body_chunks.append(struct.pack("<iI", lyr_no, len(nb)))
+        body_chunks.append(nb)
+        body_chunks.append(struct.pack("<I", 1))  # enabled=1
+        body_chunks.append(struct.pack("<2I", 0, len(vals)))  # rle=0, elem_count=len(vals)
+        if kind == "f32":
+            body_chunks.append(struct.pack(f"<{len(vals)}f", *vals))
+        else:
+            body_chunks.append(struct.pack(f"<{len(vals)}B", *vals))
+    body = b"".join(body_chunks)
+    return struct.pack("<iI", GROUND_PAINT_MAGIC, len(body)) + body
 
 
 def _make_ai_bytes(verts, faces) -> bytes:
-    chunks = [struct.pack("<i", len(verts))]
-    for v in verts:
-        chunks.append(struct.pack("<3f", *v))
-    chunks.append(struct.pack("<i", 0))  # 0 edges
-    chunks.append(struct.pack("<i", len(faces)))
-    for f in faces:
-        chunks.append(struct.pack(f"<{1 + len(f)}i", len(f), *f))
-    return b"".join(chunks)
+    from core.scene_editor.sco_parser import serialize_ai_mesh_bytes
+    return serialize_ai_mesh_bytes(ScoAiMesh(vertices=verts, faces=faces))
 
 
 class TestTerrainCodeAndABElevation(unittest.TestCase):
