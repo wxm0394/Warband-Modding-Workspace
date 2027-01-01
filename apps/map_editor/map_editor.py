@@ -25,31 +25,35 @@ from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 
 
+from core.map_geometry.shoreline import relax_shoreline, ShorelineParams
+from core.map_geometry.subdivide import subdivide_mesh
 
-# 16 种原生 Warband 大地图地形材质 (严格遵循 header_terrain_types.py 引擎标准)
+
+# 地形码严格对应引擎 header_terrain_types.py（6 / 14 引擎未定义，仅做兼容占位）
 TERRAIN_COLORS = {
-    0: QColor(25, 45, 110),     # 0: 海洋 (rt_water)
-    1: QColor(105, 105, 105),   # 1: 山脉 (rt_mountain)
-    2: QColor(125, 115, 85),    # 2: 草原山脉 (rt_steppe_mountain)
-    3: QColor(85, 145, 45),     # 3: 平原 (rt_plain)
-    4: QColor(240, 245, 255),   # 4: 雪原 (rt_snow)
-    5: QColor(225, 205, 105),   # 5: 沙漠 (rt_desert)
-    6: QColor(185, 175, 85),    # 6: 草原 (rt_steppe)
-    7: QColor(155, 105, 55),    # 7: 浅滩/桥梁 (rt_bridge)
-    8: QColor(55, 125, 220),    # 8: 河流 (rt_river)
-    9: QColor(205, 210, 215),   # 9: 雪山 (rt_snow_mountain)
-    10: QColor(105, 135, 45),   # 10: 草原森林 (rt_steppe_forest)
-    11: QColor(35, 85, 25),     # 11: 森林 (rt_forest)
-    12: QColor(155, 185, 185),  # 12: 雪原森林 (rt_snow_forest)
-    13: QColor(185, 165, 65),   # 13: 沙漠森林 (rt_desert_forest)
-    14: QColor(155, 135, 85),   # 14: 沙漠山脉 (原版无，兼容用)
-    15: QColor(190, 0, 190),    # 15: 远洋/深水 (原版无，兼容用)
+    0: QColor(25, 45, 110),     # rt_water
+    1: QColor(105, 105, 105),   # rt_mountain
+    2: QColor(185, 175, 85),    # rt_steppe
+    3: QColor(85, 145, 45),     # rt_plain
+    4: QColor(240, 245, 255),   # rt_snow
+    5: QColor(225, 205, 105),   # rt_desert
+    6: QColor(90, 90, 90),      # (未定义)
+    7: QColor(155, 105, 55),    # rt_bridge
+    8: QColor(55, 125, 220),    # rt_river
+    9: QColor(70, 95, 60),      # rt_mountain_forest
+    10: QColor(105, 135, 45),   # rt_steppe_forest
+    11: QColor(35, 85, 25),     # rt_forest
+    12: QColor(155, 185, 185),  # rt_snow_forest
+    13: QColor(185, 165, 65),   # rt_desert_forest
+    14: QColor(90, 90, 90),     # (未定义)
+    15: QColor(190, 0, 190),    # rt_deep_water
 }
 
 TERRAIN_NAMES = {
-    0: "海洋", 1: "山脉", 2: "草原山脉", 3: "平原", 4: "雪原", 5: "沙漠",
-    6: "草原", 7: "桥梁", 8: "河流", 9: "雪山", 10: "草原森林",
-    11: "森林", 12: "雪原森林", 13: "沙漠森林", 14: "沙漠山脉", 15: "远洋深水"
+    0: "海洋", 1: "山脉", 2: "草原", 3: "平原", 4: "雪原", 5: "沙漠",
+    6: "(引擎未定义)", 7: "桥梁", 8: "河流", 9: "山地森林",
+    10: "草原森林", 11: "森林", 12: "雪原森林", 13: "沙漠森林", 14: "(引擎未定义)",
+    15: "远洋深水"
 }
 
 
@@ -608,6 +612,7 @@ class MapView(QGraphicsView):
             super().mouseMoveEvent(event)
             
     def mouseReleaseEvent(self, event):
+        self.editor.last_subdivide_pos = None
         if event.button() == Qt.RightButton or (self._is_panning and event.button() == Qt.LeftButton):
             self._is_panning = False
             self.setCursor(Qt.ArrowCursor)
@@ -719,13 +724,16 @@ class MapEditor(QMainWindow):
         self.scale_factor = 4.0
         
         self.zoom_level = 1.0
-        self.active_tool = "party"  # hand, party, pencil, fill, picker
+        self.active_tool = "party"  # hand, party, pencil, subdivide_brush, fill, picker
+        self.last_subdivide_pos = None
         self.selected_terrain = 3   # 默认平原
         self.is_modified = False
         
         self.undo_stack = []
         self.redo_stack = []
         self._active_stroke = None  # 笔刷单次拖拽合并撤销缓存 {face_idx: old_terrain}
+        self.vert_faces = []
+        self.dirty_vertices = set()
         
         self.id_map_image = None
         self.visual_image = None
@@ -855,10 +863,11 @@ class MapEditor(QMainWindow):
         self.act_hand = self.create_tool_action("✋", "漫游拖动", "hand")
         self.act_party = self.create_tool_action("↖", "选择与移动据点", "party", checked=True)
         self.act_pencil = self.create_tool_action("✏️", "地形铅笔涂抹", "pencil")
+        self.act_subdivide_brush = self.create_tool_action("🪓", "局部细分笔刷 (自适应切细网格，提高画笔精度)", "subdivide_brush")
         self.act_fill = self.create_tool_action("🪣", "区域填充(油漆桶)", "fill")
         self.act_picker = self.create_tool_action("💉", "地形吸管", "picker")
         
-        for act in [self.act_hand, self.act_party, self.act_pencil, self.act_fill, self.act_picker]:
+        for act in [self.act_hand, self.act_party, self.act_pencil, self.act_subdivide_brush, self.act_fill, self.act_picker]:
             btn = QToolButton()
             btn.setDefaultAction(act)
             center_layout.addWidget(btn)
@@ -1181,6 +1190,19 @@ class MapEditor(QMainWindow):
         # 集成到主工作区，省略独立的打开菜单项
         act_subdivide = menu.addAction("🕸 全局网格细分 (Subdivide Map)")
         act_subdivide.triggered.connect(self.subdivide_map)
+        
+        act_shore = menu.addAction("🌊 岸线平滑 (Shoreline Relax)...")
+        act_shore.triggered.connect(self.open_shoreline_dialog)
+        
+        menu.addSeparator()
+        
+        act_open_map = menu.addAction("🗺 打开 map.txt...\tCtrl+O")
+        act_open_map.setShortcut(QKeySequence("Ctrl+O"))
+        act_open_map.triggered.connect(lambda: self.load_maptxt())
+        
+        act_open_parties = menu.addAction("🏰 打开 parties.txt...")
+        act_open_parties.triggered.connect(lambda: self.load_parties())
+        
         menu.addSeparator()
         
         act_save = menu.addAction("📄 保存文件 (Save All)\tCtrl+S")
@@ -1261,6 +1283,22 @@ class MapEditor(QMainWindow):
             self.update_status("没有可撤销的操作")
             return
         record = self.undo_stack.pop()
+        if isinstance(record, dict) and record.get('type') == 'topology':
+            self.vertices = list(record['old_vertices'])
+            self.faces = list(record['old_faces'])
+            self.dirty_vertices.clear()
+            self._rebuild_mesh_structures()
+            self.build_map_images()
+            self.redo_stack.append(record)
+            self.is_modified = True
+            self.update_status(f"已撤销{record.get('desc', '网格细分')}")
+            return
+        elif isinstance(record, dict):
+            self._apply_geom_record(record, forward=False)
+            self.redo_stack.append(record)
+            self.is_modified = True
+            self.update_status("已撤销岸线平滑")
+            return
         to_redo = []
         painter = QPainter(self.map_pixmap)
         painter.setPen(Qt.NoPen)
@@ -1283,6 +1321,22 @@ class MapEditor(QMainWindow):
             self.update_status("没有可重做的操作")
             return
         record = self.redo_stack.pop()
+        if isinstance(record, dict) and record.get('type') == 'topology':
+            self.vertices = list(record['new_vertices'])
+            self.faces = list(record['new_faces'])
+            self.dirty_vertices.clear()
+            self._rebuild_mesh_structures()
+            self.build_map_images()
+            self.undo_stack.append(record)
+            self.is_modified = True
+            self.update_status(f"已重做{record.get('desc', '网格细分')}")
+            return
+        elif isinstance(record, dict):
+            self._apply_geom_record(record, forward=True)
+            self.undo_stack.append(record)
+            self.is_modified = True
+            self.update_status("已重做岸线平滑")
+            return
         to_undo = []
         painter = QPainter(self.map_pixmap)
         painter.setPen(Qt.NoPen)
@@ -1299,6 +1353,114 @@ class MapEditor(QMainWindow):
         self.undo_stack.append(to_undo)
         self.is_modified = True
         self.update_status("已重做操作")
+
+    # ==================== 岸线平滑 ====================
+    def open_shoreline_dialog(self):
+        if not self.faces:
+            QMessageBox.warning(self, "岸线平滑", "请先载入 map.txt")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("🌊 岸线平滑 (拓扑不变)")
+        form = QFormLayout(dlg)
+
+        sp_iter = QSpinBox(); sp_iter.setRange(1, 30); sp_iter.setValue(6)
+        cb_river = QCheckBox("河岸参与 XY 平滑"); cb_river.setChecked(True)
+        cb_bowtie = QCheckBox("修复水陆蝴蝶结奇点 (会改少量面片地形码)"); cb_bowtie.setChecked(True)
+        sp_shift = QDoubleSpinBox(); sp_shift.setRange(0.1, 1.0); sp_shift.setSingleStep(0.05); sp_shift.setValue(0.45)
+        sp_slope = QDoubleSpinBox(); sp_slope.setRange(0.0, 1.0); sp_slope.setSingleStep(0.05); sp_slope.setValue(0.0)
+        sp_slope.setSpecialValueText("关闭")
+        sp_rings = QSpinBox(); sp_rings.setRange(1, 8); sp_rings.setValue(3)
+
+        form.addRow("Taubin 迭代轮数", sp_iter)
+        form.addRow("", cb_river)
+        form.addRow("", cb_bowtie)
+        form.addRow("单点最大位移 (×岸线边长)", sp_shift)
+        form.addRow("近海坡度上限 ΔZ/ΔL", sp_slope)
+        form.addRow("坡度作用圈数", sp_rings)
+        tip = QLabel("坡度限制只压低靠海陆地、不抬高；河流 Z 永不修改。\n边界顶点 / 三岔口 / 桥头自动锁定。Ctrl+Z 可整体撤销。")
+        tip.setStyleSheet("color: #64748b; font-size: 11px;")
+        form.addRow(tip)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        params = ShorelineParams(
+            iterations=sp_iter.value(),
+            include_rivers=cb_river.isChecked(),
+            fix_bowties=cb_bowtie.isChecked(),
+            max_shift_ratio=sp_shift.value(),
+            coast_slope=sp_slope.value(),
+            coast_rings=sp_rings.value(),
+        )
+        self.status_bar.showMessage("岸线平滑计算中...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            faces_in = [(f['terrain'], f['v1'], f['v2'], f['v3']) for f in self.faces]
+            res = relax_shoreline(self.vertices, faces_in, params)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not res.vertex_moves and not res.terrain_changes:
+            self.update_status("岸线平滑：无可调整顶点")
+            return
+        record = {
+            'kind': 'shoreline',
+            'verts': [(v, old, new) for v, (old, new) in res.vertex_moves.items()],
+            'faces': list(res.terrain_changes),
+        }
+        self._apply_geom_record(record, forward=True)
+        self.undo_stack.append(record)
+        self.redo_stack.clear()
+        self.is_modified = True
+        s = res.stats
+        self.update_status(
+            f"岸线平滑完成：移动 {s['moved']} / 岸线顶点 {s['shore_vertices']} (锁定 {s['pinned']})，"
+            f"蝴蝶结翻转 {s['bowtie_faces_flipped']} 面，Z 压低 {s['z_lowered']} 点，"
+            f"水域面积变化 {s['water_area_delta_pct']:+.3f}%，最大位移 {s['max_shift']:.2f}"
+        )
+
+    def _apply_geom_record(self, record, forward=True):
+        affected = set()
+        for v, old, new in record['verts']:
+            self.vertices[v] = tuple(new if forward else old)
+            self.dirty_vertices.add(v)
+            affected.update(self.vert_faces[v])
+        for fi, old_t, new_t in record['faces']:
+            self.faces[fi]['terrain'] = new_t if forward else old_t
+            affected.add(fi)
+        self._refresh_faces(affected)
+
+    def _refresh_faces(self, indices):
+        vis = QPainter(self.map_pixmap)
+        vis.setPen(Qt.NoPen)
+        idp = QPainter(self.id_map_image)
+        idp.setPen(Qt.NoPen)
+        for i in indices:
+            f = self.faces[i]
+            v1, v2, v3 = self.vertices[f['v1']], self.vertices[f['v2']], self.vertices[f['v3']]
+            ocell = (int(f['cx'] // self.grid_size), int(f['cy'] // self.grid_size))
+            f['cx'] = (v1[0] + v2[0] + v3[0]) / 3
+            f['cy'] = (v1[1] + v2[1] + v3[1]) / 3
+            ncell = (int(f['cx'] // self.grid_size), int(f['cy'] // self.grid_size))
+            if ncell != ocell:
+                lst = self.spatial_grid.get(ocell)
+                if lst and i in lst:
+                    lst.remove(i)
+                self.spatial_grid.setdefault(ncell, []).append(i)
+            poly = QPolygonF([self.game_to_pixel_pt(v1[0], v1[1]),
+                              self.game_to_pixel_pt(v2[0], v2[1]),
+                              self.game_to_pixel_pt(v3[0], v3[1])])
+            vis.setBrush(TERRAIN_COLORS.get(f['terrain'], QColor(255, 0, 255)))
+            vis.drawPolygon(poly)
+            idp.setBrush(QColor((i & 0xFF0000) >> 16, (i & 0x00FF00) >> 8, i & 0x0000FF))
+            idp.drawPolygon(poly)
+        vis.end()
+        idp.end()
+        self.map_pixmap_item.setPixmap(self.map_pixmap)
 
     def export_image(self):
         if not self.map_pixmap:
@@ -1819,12 +1981,63 @@ class MapEditor(QMainWindow):
         elif self.active_tool == "pencil":
             self._active_stroke = {}
             self.apply_pencil(scene_pos)
+        elif self.active_tool == "subdivide_brush":
+            self.last_subdivide_pos = scene_pos
+            self.apply_subdivide_brush(scene_pos)
 
     def handle_tool_drag(self, scene_pos):
         if self.active_tool == "pencil":
             if self._active_stroke is None:
                 self._active_stroke = {}
             self.apply_pencil(scene_pos)
+        elif self.active_tool == "subdivide_brush":
+            if not hasattr(self, 'last_subdivide_pos') or self.last_subdivide_pos is None:
+                self.last_subdivide_pos = scene_pos
+                self.apply_subdivide_brush(scene_pos)
+            else:
+                dx = scene_pos.x() - self.last_subdivide_pos.x()
+                dy = scene_pos.y() - self.last_subdivide_pos.y()
+                radius_px = max(15.0, float(self.spin_brush.value()) * self.scale_factor)
+                if dx * dx + dy * dy >= (radius_px * 0.7) ** 2:
+                    self.last_subdivide_pos = scene_pos
+                    self.apply_subdivide_brush(scene_pos)
+
+    def get_faces_in_radius(self, scene_pos, radius):
+        if not self.faces:
+            return []
+        if radius <= 0:
+            f_idx = self.get_face_at(scene_pos)
+            return [f_idx] if f_idx >= 0 else []
+
+        gx, gy = self.pixel_to_game(scene_pos.x(), scene_pos.y())
+        r_search = max(float(radius), self.grid_size)
+        r_grid = int(r_search // self.grid_size) + 1
+        cgx, cgy = int(gx // self.grid_size), int(gy // self.grid_size)
+
+        res = []
+        radius_sq = float(radius) ** 2
+        for nx in range(cgx - r_grid, cgx + r_grid + 1):
+            for ny in range(cgy - r_grid, cgy + r_grid + 1):
+                if (nx, ny) in self.spatial_grid:
+                    for fi in self.spatial_grid[(nx, ny)]:
+                        f = self.faces[fi]
+                        if (f['cx'] - gx) ** 2 + (f['cy'] - gy) ** 2 <= radius_sq:
+                            res.append(fi)
+
+        if not res:
+            f_idx = self.get_face_at(scene_pos)
+            if f_idx >= 0:
+                res.append(f_idx)
+        return res
+
+    def apply_subdivide_brush(self, scene_pos):
+        if not self.faces or not self.vertices:
+            return
+        radius = self.spin_brush.value()
+        targets = self.get_faces_in_radius(scene_pos, radius)
+        if not targets:
+            return
+        self.apply_mesh_subdivision(target_faces=targets, desc="局部细分笔刷", min_edge_len=0.5)
 
     def handle_tool_release(self):
         if self._active_stroke:
@@ -1925,6 +2138,7 @@ class MapEditor(QMainWindow):
         self.faces = []
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self.dirty_vertices = set()
         
         idx = 0
         num_verts = int(lines[idx].strip())
@@ -1989,6 +2203,10 @@ class MapEditor(QMainWindow):
                 f1, f2 = faces_on_edge
                 self.adj[f1].append(f2)
                 self.adj[f2].append(f1)
+        self.vert_faces = [[] for _ in range(len(self.vertices))]
+        for i, f in enumerate(self.faces):
+            for k in ('v1', 'v2', 'v3'):
+                self.vert_faces[f[k]].append(i)
 
     def build_map_images(self):
         self.status_bar.showMessage("渲染大地图网格中...")
@@ -2529,26 +2747,53 @@ class MapEditor(QMainWindow):
         try:
             saved_files = []
             if self.map_filepath and self.faces:
-                lines = [f"{len(self.vertices)}\n"]
-                for v in self.vertices:
-                    lines.append(f"{v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
-                lines.append(f"{len(self.faces)}\n")
-                for f in self.faces:
-                    parts = f['orig_parts']
-                    parts[0] = str(f['terrain'])
-                    lines.append(" ".join(parts) + "\n")
+                with open(self.map_filepath, 'r', newline='') as f:
+                    map_lines = f.readlines()
+                eol_char = "\r\n" if map_lines and map_lines[0].endswith("\r\n") else "\n"
+                eol = lambda s: "\r\n" if s.endswith("\r\n") else "\n"
+                idx = 0
+                num_verts = int(map_lines[idx].strip())
+                num_faces = int(map_lines[num_verts + 1].strip()) if num_verts + 1 < len(map_lines) else 0
+
+                if len(self.vertices) != num_verts or len(self.faces) != num_faces:
+                    # 拓扑数量发生改变（例如执行了网格细分），全量无损重写
+                    out_lines = [f"{len(self.vertices)}{eol_char}"]
+                    for v in self.vertices:
+                        out_lines.append(f"{v[0]:.6f} {v[1]:.6f} {v[2]:.6f} {eol_char}")
+                    out_lines.append(f"{len(self.faces)}{eol_char}")
+                    for f in self.faces:
+                        parts = list(f.get('orig_parts', [str(f['terrain']), '0', '3', str(f['v1']), str(f['v2']), str(f['v3'])]))
+                        parts[0] = str(f['terrain'])
+                        out_lines.append("  " + "  ".join(parts) + " " + eol_char)
+                else:
+                    # 拓扑未变，仅定点覆盖有变动的顶点和面片
+                    for v in self.dirty_vertices:
+                        x, y, z = self.vertices[v]
+                        li = 1 + v
+                        map_lines[li] = f"{x:.6f} {y:.6f} {z:.6f} " + eol(map_lines[li])
+                    idx = num_verts + 2
+                    for i in range(num_faces):
+                        t = str(self.faces[i]['terrain'])
+                        line = map_lines[idx]
+                        m = re.match(r'(\s*)(\S+)', line)
+                        if m and m.group(2) != t:
+                            map_lines[idx] = m.group(1) + t + line[m.end():]
+                        self.faces[i]['orig_parts'][0] = t
+                        idx += 1
+                    out_lines = map_lines
+
                 map_path = Path(self.map_filepath)
                 tx_map = Transaction(
                     target_file=map_path,
-                    new_content="".join(lines),
+                    new_content="".join(out_lines),
                     description="地图工作台保存 map.txt",
                     backup_dir=self._get_backup_dir(self.map_filepath),
                     original_mtime=self.map_mtime,
                 )
                 tx_map.commit()
+                self.dirty_vertices.clear()
                 self.map_mtime = os.path.getmtime(self.map_filepath)
                 saved_files.append("map.txt")
-
             if self.parties_filepath and self.original_parties_lines:
                 for p in self.parties:
                     parts = p['parts']
@@ -2602,83 +2847,125 @@ class MapEditor(QMainWindow):
             QMessageBox.critical(self, "错误", f"保存失败:\n{str(e)}")
 
 
+    def _rebuild_mesh_structures(self):
+        num_faces = len(self.faces)
+        num_verts = len(self.vertices)
+
+        # 1. 重构空间网格索引
+        self.spatial_grid = {}
+        for i, f_dict in enumerate(self.faces):
+            if 'cx' not in f_dict or 'cy' not in f_dict:
+                v1, v2, v3 = self.vertices[f_dict['v1']], self.vertices[f_dict['v2']], self.vertices[f_dict['v3']]
+                f_dict['cx'] = (v1[0] + v2[0] + v3[0]) / 3.0
+                f_dict['cy'] = (v1[1] + v2[1] + v3[1]) / 3.0
+            gx, gy = int(f_dict['cx'] // self.grid_size), int(f_dict['cy'] // self.grid_size)
+            self.spatial_grid.setdefault((gx, gy), []).append(i)
+
+        # 2. O(N) 极速构建相邻面拓扑
+        self.adj = [[] for _ in range(num_faces)]
+        edge_to_faces = {}
+        for i, f in enumerate(self.faces):
+            for e in [
+                tuple(sorted((f['v1'], f['v2']))),
+                tuple(sorted((f['v2'], f['v3']))),
+                tuple(sorted((f['v3'], f['v1']))),
+            ]:
+                edge_to_faces.setdefault(e, []).append(i)
+        for faces_on_edge in edge_to_faces.values():
+            if len(faces_on_edge) == 2:
+                f1, f2 = faces_on_edge
+                self.adj[f1].append(f2)
+                self.adj[f2].append(f1)
+
+        # 3. 重建顶点-面片关联 (供岸线平滑器使用)
+        self.vert_faces = [[] for _ in range(num_verts)]
+        for i, f in enumerate(self.faces):
+            for k in ('v1', 'v2', 'v3'):
+                self.vert_faces[f[k]].append(i)
+
+    def apply_mesh_subdivision(self, target_faces=None, desc="网格细分", min_edge_len=0.5):
+        if not self.vertices or not self.faces:
+            return False
+
+        new_v, new_f, stats = subdivide_mesh(
+            self.vertices,
+            self.faces,
+            target_faces=target_faces,
+            min_edge_len=min_edge_len,
+        )
+
+        if stats["split_faces"] == 0:
+            self.update_status("所选区域已达最细网格精度（边长小于最小阈值），无需继续细分")
+            return False
+
+        # 压入撤销栈 (支持 Ctrl+Z 一键撤回)
+        record = {
+            'type': 'topology',
+            'desc': desc,
+            'old_vertices': list(self.vertices),
+            'old_faces': list(self.faces),
+            'new_vertices': new_v,
+            'new_faces': new_f,
+        }
+        self.undo_stack.append(record)
+        self.redo_stack.clear()
+
+        self.vertices = new_v
+        self.faces = new_f
+        self.dirty_vertices.clear()
+        self.is_modified = True
+
+        self._rebuild_mesh_structures()
+        self.build_map_images()
+
+        self.update_status(
+            f"{desc}完成：切分 {stats['split_faces']} 面 (红细分 1拆4: {stats['red_splits']} / 绿对分 1拆2: {stats['green_splits']})，"
+            f"新增 {stats['new_verts']} 顶点，总面数: {stats['total_faces']}，0 悬挂T-Junction"
+        )
+        return True
+
     def subdivide_map(self):
         if not self.faces or not self.vertices:
             return
-        
-        reply = QMessageBox.question(self, '高危操作警告', 
-                                     '全局细分将使得地图网格的面数变为原来的 4 倍，顶点数大幅增加。此操作虽然能大幅度缓解水陆交接处的狗牙现象，但也可能导致游戏内卡顿或超出引擎上限。建议在备份好的项目上使用。\n\n是否继续？',
-                                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+
+        reply = QMessageBox.question(
+            self,
+            '全局网格细分确认',
+            f'全局细分将把每个三角形 1 拆为 4（边长减半），大幅提高笔刷最小精度！\n\n'
+            f'当前：{len(self.vertices)} 顶点 / {len(self.faces)} 面片\n'
+            f'细分后预计：约 {len(self.faces) * 4} 面片\n\n'
+            f'战团引擎可流畅支持 10 万面片以上（如 Imperia 为 13 万面）。\n支持随时按 Ctrl+Z 撤销。\n是否立即执行？',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
         if reply == QMessageBox.No:
             return
-        
-        self.status_bar.showMessage("正在全局细分网格，请耐心等待...")
-        QApplication.processEvents()
-        
-        edge_to_midpoint = {}
-        new_vertices = self.vertices.copy()
-        new_faces = []
-        
-        def get_midpoint(v1, v2):
-            edge = (min(v1, v2), max(v1, v2))
-            if edge in edge_to_midpoint:
-                return edge_to_midpoint[edge]
-            pt1 = self.vertices[v1]
-            pt2 = self.vertices[v2]
-            mid_pt = ((pt1[0]+pt2[0])/2, (pt1[1]+pt2[1])/2, (pt1[2]+pt2[2])/2)
-            idx = len(new_vertices)
-            new_vertices.append(mid_pt)
-            edge_to_midpoint[edge] = idx
-            return idx
 
-        for f in self.faces:
-            v1, v2, v3 = f['v1'], f['v2'], f['v3']
-            m12 = get_midpoint(v1, v2)
-            m23 = get_midpoint(v2, v3)
-            m31 = get_midpoint(v3, v1)
-            
-            terrain = f['terrain']
-            def create_face(va, vb, vc):
-                cx, cy = (new_vertices[va][0]+new_vertices[vb][0]+new_vertices[vc][0])/3, (new_vertices[va][1]+new_vertices[vb][1]+new_vertices[vc][1])/3
-                parts = [str(terrain), '0', '3', str(va), str(vb), str(vc)]
-                return {
-                    'terrain': terrain, 'v1': va, 'v2': vb, 'v3': vc,
-                    'orig_parts': parts, 'cx': cx, 'cy': cy
-                }
-            
-            new_faces.append(create_face(v1, m12, m31))
-            new_faces.append(create_face(v2, m23, m12))
-            new_faces.append(create_face(v3, m31, m23))
-            new_faces.append(create_face(m12, m23, m31))
-            
-        self.vertices = new_vertices
-        self.faces = new_faces
-        
-        self.status_bar.showMessage("正在重构细分后的空间网格拓扑...")
+        self.status_bar.showMessage("正在全局细分网格，请稍候...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         QApplication.processEvents()
-        
-        num_faces = len(self.faces)
-        self.spatial_grid = {}
-        for i, f_dict in enumerate(self.faces):
-            cx, cy = f_dict['cx'], f_dict['cy']
-            gx, gy = int(cx // self.grid_size), int(cy // self.grid_size)
-            if (gx, gy) not in self.spatial_grid: self.spatial_grid[(gx, gy)] = []
-            self.spatial_grid[(gx, gy)].append(i)
-            
-        self._rebuild_adjacency()
-
-        self.is_modified = True
-        self.undo_stack.clear()
-        self.redo_stack.clear()
-        self.status_bar.showMessage("细分完成！正在渲染新地图...")
-        QApplication.processEvents()
-
-        self.build_map_images()
-        QMessageBox.information(self, "细分完成", f"网格已成功细分！\n现在顶点数: {len(self.vertices)}\n面数: {len(self.faces)}")
+        try:
+            ok = self.apply_mesh_subdivision(target_faces=None, desc="全局网格细分", min_edge_len=0.0)
+            if ok:
+                QMessageBox.information(
+                    self,
+                    "细分完成",
+                    f"网格已成功 1 拆 4 细分！\n"
+                    f"当前顶点数: {len(self.vertices)}\n"
+                    f"当前面数: {len(self.faces)}\n"
+                    f"三角形边长已减半，画笔精度提升 4 倍！\n"
+                    f"（随时可按 Ctrl+Z 撤销）",
+                )
+        finally:
+            QApplication.restoreOverrideCursor()
 
 if __name__ == '__main__':
     QCoreApplication.setAttribute(Qt.AA_UseSoftwareOpenGL)
     app = QApplication(sys.argv)
     ex = MapEditor()
+    if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
+        ex.load_maptxt(sys.argv[1])
+        if len(sys.argv) > 2 and os.path.exists(sys.argv[2]):
+            ex.load_parties(sys.argv[2])
     ex.show()
     sys.exit(app.exec_())
