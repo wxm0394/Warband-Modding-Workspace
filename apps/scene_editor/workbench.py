@@ -49,7 +49,7 @@ from core.scene_editor.brf_indexer import (
     parse_scenes_txt,
 )
 from core.validation.scene_validator import SceneValidator
-from core.scene_editor.brf_geometry import BrfGeometry, load_brf_geometries
+from core.scene_editor.brf_geometry import BrfGeometry, collect_required_brf_files, load_brf_geometries
 from core.scene_editor.scene_3d_data import build_scene_3d_snapshot
 from apps.scene_editor.viewport_3d import create_scene_3d_viewport
 from core.backup_diff.transaction import ConcurrencyConflictError
@@ -173,6 +173,7 @@ class SceneEditorWorkbench(QWidget):
         self.brf_index: BrfIndex = BrfIndex()
         self.brf_meshes: Dict[str, BrfGeometry] = {}
         self.brf_bodies: Dict[str, BrfGeometry] = {}
+        self._loaded_brf_geom_files: Set[str] = set()
         self.sco_files: Dict[str, Path] = {}
 
         self.current_scene_id: Optional[str] = None
@@ -402,13 +403,7 @@ class SceneEditorWorkbench(QWidget):
         self.brf_index = index_mod_brfs(ctx.module_path)
         self.brf_meshes.clear()
         self.brf_bodies.clear()
-        res_dir = ctx.module_path / "Resource"
-        for brf_name in self.brf_index.loaded_brf_files:
-            bp = res_dir / brf_name
-            if bp.exists():
-                m_map, b_map = load_brf_geometries(bp)
-                self.brf_meshes.update(m_map)
-                self.brf_bodies.update(b_map)
+        self._loaded_brf_geom_files.clear()
         self.lbl_brf_summary.setText(
             f"已加载 BRF: {len(self.brf_index.loaded_brf_files)} | "
             f"缺失: {len(self.brf_index.missing_brf_files)} | "
@@ -757,10 +752,29 @@ class SceneEditorWorkbench(QWidget):
         bak_msg = f"\n已自动备份原始文件: {bak.name}" if bak else ""
         QMessageBox.information(self, "保存成功", f"已原子写回 {self.current_sco_path.name}。{bak_msg}")
 
+    def _ensure_scene_brf_geometries(self):
+        """按当前场景引用到的 scene_props 懒加载对应 BRF 几何体并缓存，避免大型 Mod 启动阻塞主线程。"""
+        if not self.ctx or not self.current_sco:
+            return
+        res_dir = self.ctx.module_path / "Resource"
+        if not res_dir.exists():
+            return
+        needed = collect_required_brf_files(self.current_sco, self.scene_props, self.brf_index)
+        for brf_name in sorted(needed):
+            if brf_name in self._loaded_brf_geom_files:
+                continue
+            bp = res_dir / brf_name
+            if bp.exists():
+                m_map, b_map = load_brf_geometries(bp)
+                self.brf_meshes.update(m_map)
+                self.brf_bodies.update(b_map)
+            self._loaded_brf_geom_files.add(brf_name)
+
     def _sync_3d_viewport(self):
         if not self.current_sco:
             self.viewport_3d.set_snapshot(None)
             return
+        self._ensure_scene_brf_geometries()
         rec = self.scene_records.get(self.current_scene_id or "")
         snap = build_scene_3d_snapshot(
             self.current_sco,

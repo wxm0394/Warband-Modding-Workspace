@@ -37,7 +37,7 @@ jobs:
         run: python -m pytest -v tests/regression/test_shared_core.py
 
       - name: Run GUI regression tests
-        run: QT_QPA_PLATFORM=offscreen xvfb-run -a python -m pytest -v tests/regression/test_map_party_icons.py
+        run: QT_QPA_PLATFORM=offscreen xvfb-run -a python -m pytest -v tests/regression/test_map_party_icons.py tests/regression/test_workbenches_gui.py
 
   build-windows:
     needs: [test]
