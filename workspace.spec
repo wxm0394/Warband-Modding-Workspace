@@ -1,5 +1,27 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+try:
+    from PyInstaller.utils.hooks import collect_submodules
+    _opengl_hiddenimports = collect_submodules('OpenGL')
+except Exception:
+    _opengl_hiddenimports = [
+        'OpenGL',
+        'OpenGL.GL',
+        'OpenGL.GLU',
+        'OpenGL.platform',
+        'OpenGL.platform.glx',
+        'OpenGL.platform.egl',
+        'OpenGL.platform.win32',
+        'OpenGL.arrays',
+        'OpenGL.arrays.ctypesarrays',
+        'OpenGL.arrays.lists',
+        'OpenGL.arrays.numbers',
+        'OpenGL.arrays.strings',
+        'OpenGL.arrays.nones',
+        'OpenGL.raw.GL',
+        'OpenGL.raw.GLU',
+    ]
+
 block_cipher = None
 
 # Exclude unused heavy PyQt5 modules and standard libraries to minimize bundle size
@@ -38,10 +60,7 @@ hiddenimports = [
     'apps.item_stats_editor.workbench',
     'apps.scene_editor.workbench',
     'apps.scene_editor.viewport_3d',
-    'OpenGL',
-    'OpenGL.GL',
-    'OpenGL.GLU',
-]
+] + _opengl_hiddenimports
 
 a = Analysis(
     ['workspace.py'],

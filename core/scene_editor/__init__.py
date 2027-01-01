@@ -56,6 +56,7 @@ __all__ = [
     "parse_scenes_txt",
     "parse_scene_props_txt",
     "BrfGeometry",
+    "collect_required_brf_files",
     "load_brf_geometries",
     "make_unit_box_geometry",
     "OrbitFlyCamera",

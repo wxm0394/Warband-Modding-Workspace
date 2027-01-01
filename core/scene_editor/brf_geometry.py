@@ -2,8 +2,15 @@ import math
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
-from core.scene_editor.brf_indexer import _find_section_offsets, _read_len_str
+from typing import Dict, List, Optional, Set, Tuple
+from core.scene_editor.brf_indexer import (
+    BrfIndex,
+    ScenePropRecord,
+    _VALID_RES_NAME_RE,
+    _find_section_offsets,
+    _read_len_str,
+)
+from core.scene_editor.sco_parser import ScoFile
 
 
 @dataclass
@@ -73,6 +80,71 @@ def _make_octahedron(cx: float, cy: float, cz: float, radius: float, offset_idx:
     return verts, tris
 
 
+def _skip_rigging_table(chunk: bytes, off: int, num_skin: int) -> Optional[int]:
+    """
+    跳过 Warband BRF mesh 的蒙皮权重表：
+    1) 扁平格式：num_skin * (pos_idx:i32, bone_idx:i32, weight:f32) = 12 字节/项
+    2) 按骨骼分组格式：num_skin * (bone_idx:i32, count:i32, count * (pos_idx:i32, weight:f32))
+    通过检查落点处的 num_frames 合法性确定正确布局。
+    """
+    def _looks_like_frames_start(pos: int) -> bool:
+        if pos + 8 > len(chunk):
+            return False
+        nf, nxt = struct.unpack_from("<2i", chunk, pos)
+        if not (0 <= nf <= 1024):
+            return False
+        if nf == 0:
+            return 0 < nxt <= 400_000
+        return True
+
+    # 1. 尝试按骨骼分组格式（结构约束更严格，优先验证避免被扁平格式误吞）
+    cur = off
+    ok = True
+    for _ in range(num_skin):
+        if cur + 8 > len(chunk):
+            ok = False
+            break
+        bone_idx, cnt = struct.unpack_from("<2i", chunk, cur)
+        cur += 8
+        if bone_idx < 0 or bone_idx > 256 or cnt < 0 or cnt > 200_000 or cur + cnt * 8 > len(chunk):
+            ok = False
+            break
+        cur += cnt * 8
+    if ok and _looks_like_frames_start(cur):
+        return cur
+
+    # 2. 尝试扁平 12 字节格式
+    flat_end = off + num_skin * 12
+    if _looks_like_frames_start(flat_end):
+        return flat_end
+    return None
+
+
+def collect_required_brf_files(
+    sco: ScoFile,
+    scene_props: Dict[str, ScenePropRecord],
+    brf_index: BrfIndex,
+) -> Set[str]:
+    """计算当前 .sco 场景中实际引用到的 BRF 文件集合，供 3D 视口按需懒加载。"""
+    needed: Set[str] = set()
+    for obj in sco.objects:
+        if obj.meta_type not in (0, 3, 4) or not obj.id_str:
+            continue
+        prop = scene_props.get(obj.id_str)
+        mesh_name = prop.mesh_name if prop is not None else obj.id_str
+        body_name = prop.collision_body if prop is not None else ""
+
+        if mesh_name and mesh_name != "0":
+            brf_f = brf_index.mesh_to_brf.get(mesh_name)
+            if brf_f:
+                needed.add(brf_f)
+        if body_name and body_name != "0":
+            brf_f = brf_index.body_to_brf.get(body_name)
+            if brf_f:
+                needed.add(brf_f)
+    return needed
+
+
 def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) -> Dict[str, BrfGeometry]:
     """
     从 BRF `mesh` 节解析静态灰模几何（兼容标准 Warband Mesh 二进制布局：
@@ -88,7 +160,7 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
         return geoms
 
     off = 4
-    for _ in range(count):
+    for mesh_idx in range(count):
         res_name = _read_len_str(chunk, off)
         if res_name is None:
             break
@@ -116,7 +188,7 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
             off += 12
             positions.append((px, py, pz))
 
-        # 跳过可选 skinning 权重表 (num_skin)
+        # 跳过可选 skinning 权重表 (num_skin)，避免混合 BRF 中单个蒙皮网格阻断后续静态道具解析
         if off + 4 > len(chunk):
             break
         (num_skin,) = struct.unpack_from("<i", chunk, off)
@@ -124,8 +196,10 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
         if num_skin < 0 or num_skin > 200_000:
             break
         if num_skin > 0:
-            # 跳过 rigging: 每个条目通常含 (pos_idx, bone_idx, weight) 或嵌套表；保守中止后续流但保留已解析位置
-            break
+            next_off = _skip_rigging_table(chunk, off, num_skin)
+            if next_off is None:
+                break
+            off = next_off
 
         # 跳过额外 morph frames (num_frames)
         if off + 4 > len(chunk):
@@ -164,14 +238,26 @@ def _parse_mesh_section_geometries(chunk: bytes, max_tris_per_mesh: int = 8000) 
         if num_verts < 0 or num_verts > 400_000:
             break
 
-        # 探测顶点步长：尝试 28 bytes (简洁/经典) 或 40 bytes (带切线)，看后续 num_faces 是否合法
+        # 探测顶点步长：覆盖常见战团紧凑/标准/带切线顶点格式，并校验首面索引与下条网格边界防止误匹配
         vert_to_pos: List[int] = []
         matched_stride: Optional[int] = None
-        for stride in (28, 40, 36, 4):
+        for stride in (28, 40, 36, 44, 32, 24, 20, 16, 4):
             cand_end = off + num_verts * stride
             if cand_end + 4 <= len(chunk):
                 (cand_faces,) = struct.unpack_from("<i", chunk, cand_end)
-                if 0 <= cand_faces <= 400_000 and cand_end + 4 + cand_faces * 12 <= len(chunk):
+                faces_end = cand_end + 4 + cand_faces * 12
+                if 0 <= cand_faces <= 400_000 and faces_end <= len(chunk):
+                    if cand_faces > 0:
+                        f0, f1, f2 = struct.unpack_from("<3i", chunk, cand_end + 4)
+                        if not (0 <= f0 < num_verts and 0 <= f1 < num_verts and 0 <= f2 < num_verts):
+                            continue
+                    if mesh_idx + 1 < count:
+                        # 若后面还有网格，faces_end 处必须是合法可打印的下一条网格名称
+                        nxt_hdr = _read_len_str(chunk, faces_end)
+                        if nxt_hdr is None or not _VALID_RES_NAME_RE.match(nxt_hdr[0]):
+                            continue
+                    elif cand_faces == 0 and faces_end != len(chunk):
+                        continue
                     matched_stride = stride
                     break
         if matched_stride is None:

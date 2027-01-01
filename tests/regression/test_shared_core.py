@@ -1142,5 +1142,109 @@ items = [
         )
         self.assertEqual(len(tris_off), 0)
 
+
+    def test_brf_geometry_skips_rigged_mesh_and_supports_extended_strides(self):
+        import struct
+        from core.scene_editor.brf_geometry import load_brf_geometries
+
+        def _s(text: str) -> bytes:
+            raw = text.encode("ascii")
+            return struct.pack("<I", len(raw)) + raw
+
+        with tempfile.TemporaryDirectory() as td:
+            brf_path = Path(td) / "mixed_props.brf"
+            buf = bytearray()
+            buf += _s("rfver ") + struct.pack("<i", 1)
+            buf += _s("mesh") + struct.pack("<i", 3)
+
+            # Mesh 1: rigged armor (flat 12-byte rigging table, 16-byte compact vertex stride)
+            buf += _s("armor_rigged_flat")
+            buf += struct.pack("<I", 0)
+            buf += _s("mat_armor")
+            buf += struct.pack("<i", 3)
+            for pt in [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]:
+                buf += struct.pack("<3f", *pt)
+            buf += struct.pack("<i", 2)  # num_skin = 2 (flat: pos_idx, bone_idx, weight)
+            buf += struct.pack("<iif", 0, 1, 1.0)
+            buf += struct.pack("<iif", 1, 2, 0.5)
+            buf += struct.pack("<i", 0)  # num_frames
+            buf += struct.pack("<i", 3)  # num_verts (stride 16)
+            for vi in range(3):
+                buf += struct.pack("<iI2f", vi, 0xFFFFFFFF, 0.0, 0.0)
+            buf += struct.pack("<i", 1)
+            buf += struct.pack("<3i", 0, 1, 2)
+
+            # Mesh 2: rigged armor (per-bone grouped rigging table)
+            buf += _s("armor_rigged_bone")
+            buf += struct.pack("<I", 0)
+            buf += _s("mat_armor")
+            buf += struct.pack("<i", 3)
+            for pt in [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)]:
+                buf += struct.pack("<3f", *pt)
+            buf += struct.pack("<i", 1)  # 1 bone group
+            buf += struct.pack("<2i", 0, 2)  # bone 0, 2 weights
+            buf += struct.pack("<if", 0, 1.0)
+            buf += struct.pack("<if", 1, 1.0)
+            buf += struct.pack("<i", 0)  # num_frames
+            buf += struct.pack("<i", 3)  # num_verts (stride 44)
+            for vi in range(3):
+                buf += struct.pack("<i", vi) + (b"\x00" * 40)
+            buf += struct.pack("<i", 1)
+            buf += struct.pack("<3i", 0, 1, 2)
+
+            # Mesh 3: static scene prop after rigged meshes (must NOT be dropped)
+            buf += _s("castle_gate_static")
+            buf += struct.pack("<I", 0)
+            buf += _s("mat_stone")
+            buf += struct.pack("<i", 3)
+            for pt in [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (2.0, 0.0, 5.0)]:
+                buf += struct.pack("<3f", *pt)
+            buf += struct.pack("<i", 0)  # num_skin
+            buf += struct.pack("<i", 0)  # num_frames
+            buf += struct.pack("<i", 3)  # num_verts (stride 44)
+            for vi in range(3):
+                buf += struct.pack("<i", vi) + (b"\x00" * 40)
+            buf += struct.pack("<i", 1)
+            buf += struct.pack("<3i", 0, 1, 2)
+
+            buf += _s("end")
+            brf_path.write_bytes(bytes(buf))
+
+            meshes, _ = load_brf_geometries(brf_path)
+            self.assertIn("armor_rigged_flat", meshes)
+            self.assertIn("armor_rigged_bone", meshes)
+            self.assertIn("castle_gate_static", meshes)
+            self.assertEqual(len(meshes["castle_gate_static"].triangles), 1)
+
+    def test_collect_required_brf_files_lazy_resolution(self):
+        from core.scene_editor.brf_geometry import collect_required_brf_files
+        from core.scene_editor.brf_indexer import BrfIndex, ScenePropRecord
+        from core.scene_editor.sco_parser import ScoFile, ScoMissionObject
+
+        sco = ScoFile(
+            objects=[
+                ScoMissionObject(meta_type=0, id_str="spr_keep"),
+                ScoMissionObject(meta_type=1, sub_kind_no=0, id_str=""),
+                ScoMissionObject(meta_type=4, id_str="oak_tree_a"),
+            ]
+        )
+        props = {
+            "spr_keep": ScenePropRecord(id="spr_keep", mesh_name="keep_mesh", collision_body="bo_keep"),
+        }
+        idx = BrfIndex(
+            mesh_to_brf={
+                "keep_mesh": "castle_props.brf",
+                "oak_tree_a": "flora.brf",
+                "unused_mesh": "huge_unused.brf",
+            },
+            body_to_brf={
+                "bo_keep": "castle_bodies.brf",
+                "bo_unused": "huge_unused.brf",
+            },
+        )
+        needed = collect_required_brf_files(sco, props, idx)
+        self.assertEqual(needed, {"castle_props.brf", "castle_bodies.brf", "flora.brf"})
+        self.assertNotIn("huge_unused.brf", needed)
+
 if __name__ == "__main__":
     unittest.main()
